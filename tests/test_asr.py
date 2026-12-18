@@ -686,6 +686,33 @@ class TestDownloadModel:
         assert "parakeet" in url
         assert "ja" in url
 
+    def test_haas_ja_downloads_pinned_hf_files(self, tmp_path):
+        urls = []
+
+        def fake_download(url, dest):
+            urls.append(url)
+            Path(dest).write_bytes(b"x")
+
+        model_dir = tmp_path / "models" / main_module._HAAS_JA_TARGET
+        with patch.object(main_module, "_download_file", side_effect=fake_download):
+            main_module._download_model(str(model_dir), "haas-ja")
+
+        assert len(urls) == len(main_module._HAAS_JA_FILES)
+        assert all(
+            u.startswith(f"https://huggingface.co/{main_module._HAAS_JA_REPO}/resolve/"
+                         f"{main_module._HAAS_JA_REVISION}/")
+            for u in urls
+        )
+        for name in main_module._HAAS_JA_FILES:
+            assert (model_dir / name).is_file()
+        assert not (tmp_path / "models" / f".{model_dir.name}.part").exists()
+
+    def test_haas_ja_resolves_and_maps_to_nemo_transducer(self):
+        assert main_module._resolve_default_model("ja", "haas-ja", False) == (
+            "haas-ja", main_module._HAAS_JA_TARGET)
+        assert "haas-ja" in main_module._OFFLINE_ONLY_TYPES
+        assert "haas-ja" in main_module._NEMO_TRANSDUCER_ALIASES
+
     def test_uses_nemo_ctc_en_medium_url_for_medium_dir_name(self, tmp_path):
         url = _run_download_model(tmp_path, main_module._NEMO_CTC_EN_MEDIUM_TARGET, "nemo_ctc")
         assert "nemo-ctc-en-conformer-medium" in url

@@ -44,6 +44,9 @@ Usage:
     sherox.asr --mic --model-type parakeet-ctc-ja
     sherox.asr --wav path/to/audio.wav --model-type parakeet-ctc-ja
 
+    # Haas-ja Japanese TDT (offline, unofficial int8 ONNX conversion, ~450 MB):
+    sherox.asr --wav path/to/audio.wav --model-type haas-ja
+
     # Cohere Transcribe multilingual (offline, 14 languages):
     sherox.asr --mic --offline --model-type cohere_transcribe --language en
     sherox.asr --wav path/to/audio.wav --offline --model-type cohere_transcribe --language zh
@@ -87,7 +90,7 @@ Usage:
                                  zipformer2_ctc, multilingual_streaming
     Offline --model-type values: (blank), transducer, nemo_transducer, paraformer,
                                  whisper, ctc, nemo_ctc, sense_voice, moonshine,
-                                 fire_red_asr, cohere_transcribe, parakeet-ctc-ja,
+                                 fire_red_asr, cohere_transcribe, parakeet-ctc-ja, haas-ja,
                                  reazonspeech-ja, reazonspeech-ja-en, reazonspeech-ja-en-mls-5k
 """
 
@@ -248,6 +251,7 @@ def parse_args() -> argparse.Namespace:
             "ReazonSpeech (offline): reazonspeech-ja (Japanese), reazonspeech-ja-en (bilingual Japanese-English), "
             "reazonspeech-ja-en-mls-5k (bilingual trained on ReazonSpeech + MLS English 5k). "
             "NeMo Parakeet CTC (offline): parakeet-ctc-ja (Japanese 0.6B int8, default for --language ja). "
+            "Haas-ja (offline): haas-ja (Japanese 0.6B TDT, unofficial int8 ONNX conversion). "
             "See https://k2-fsa.github.io/sherpa/onnx/pretrained_models/"
         ),
     )
@@ -549,6 +553,22 @@ _PARAKEET_CTC_JA_INT8_ARCHIVE = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000
 _PARAKEET_CTC_JA_INT8_EXTRACTED = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8"
 _PARAKEET_CTC_JA_INT8_TARGET = "parakeet-ctc-ja-int8"
 
+# ── Haas-ja (Japanese NeMo TDT transducer, KDA prediction network) ────────────
+# Unofficial community sherpa-onnx conversion (int8 encoder) of
+# https://huggingface.co/third-intelligence/Haas-ja-v1.0 . Runs on stock
+# sherpa-onnx as a `nemo_transducer`. Files are fetched individually from a
+# pinned revision, not an archive.
+_HAAS_JA_REPO = "oboroge0/Haas-ja-v1.0-onnx-quantized"
+_HAAS_JA_REVISION = "7f5ab0a4b1bf39db78afd6691eeecbc4f9d42e39"
+_HAAS_JA_FILES = (
+    "tokens.txt",
+    "decoder.onnx",
+    "joiner.onnx",
+    "encoder.data",
+    "encoder.quantized.onnx",
+)
+_HAAS_JA_TARGET = "haas-ja-int8"
+
 # ── NeMo CTC English model URLs ────────────────────────────────────────────────
 # English NeMo Conformer CTC model (~158 MB). Auto-download default for
 # `--model-type nemo_ctc --language en`; exposes per-word confidence via CTC
@@ -721,9 +741,28 @@ _PUNCT_EXTRACTED = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-1
 _PUNCT_TARGET = "punct-ct-transformer-zh-en"
 
 
+def _download_haas_ja(model_dir: Path) -> None:
+    """Fetch the Haas-ja files into a temp dir next to *model_dir*, then rename."""
+    models_dir = model_dir.parent
+    models_dir.mkdir(parents=True, exist_ok=True)
+    part_dir = models_dir / f".{model_dir.name}.part"  # kept across retries so downloads resume
+    part_dir.mkdir(exist_ok=True)
+    _info("Model not found.")
+    for name in _HAAS_JA_FILES:
+        url = f"https://huggingface.co/{_HAAS_JA_REPO}/resolve/{_HAAS_JA_REVISION}/{name}"
+        dest = part_dir / name
+        _download_file(url, dest)
+    part_dir.rename(model_dir)
+    _info(f"Model saved to '{model_dir}'.\n")
+
+
 def _download_model(model_dir: str, model_type: str) -> None:
     """Download and extract the default model for the given model_type."""
     model_dir = Path(model_dir)
+
+    if model_type == "haas-ja" or model_dir.name == _HAAS_JA_TARGET:
+        _download_haas_ja(model_dir)
+        return
 
     # ReazonSpeech Japanese model
     if model_type == "reazonspeech-ja" or model_dir.name == _REAZON_JA_TARGET:
@@ -870,6 +909,8 @@ def _resolve_default_model(language: str, model_type: str, offline: bool) -> tup
     """Return (model_type, model_dir_name) for omitted --model-dir."""
     if model_type == "parakeet-ctc-ja":
         return model_type, _PARAKEET_CTC_JA_INT8_TARGET
+    if model_type == "haas-ja":
+        return model_type, _HAAS_JA_TARGET
     if model_type in ("ja", "reazonspeech-ja"):
         return "reazonspeech-ja", _REAZON_JA_TARGET
     if model_type in ("ja-en", "reazonspeech-ja-en"):
@@ -906,11 +947,11 @@ def _resolve_default_model(language: str, model_type: str, offline: bool) -> tup
 _OFFLINE_ONLY_TYPES = {
     "nemo_transducer", "whisper", "nemo_ctc", "sense_voice", "moonshine",
     "fire_red_asr", "cohere_transcribe", "reazonspeech-ja", "reazonspeech-ja-en",
-    "reazonspeech-ja-en-mls-5k", "parakeet-ctc-ja",
+    "reazonspeech-ja-en-mls-5k", "parakeet-ctc-ja", "haas-ja",
 }
 _OFFLINE_ONLY_NAME_PATTERNS = (
     "parakeet", "nemo", "whisper", "sense_voice", "moonshine", "fire_red_asr",
-    "cohere", "reazonspeech",
+    "cohere", "reazonspeech", "haas",
 )
 
 # Convenience aliases that _resolve_default_model()/CLI users can pass, remapped
@@ -922,6 +963,8 @@ _TRANSDUCER_AUTODETECT_ALIASES = {
 }
 # Convenience aliases remapped to the sherpa-onnx nemo_ctc model type.
 _CTC_TYPE_ALIASES = {"parakeet-ctc-ja"}
+# Convenience aliases remapped to the sherpa-onnx nemo_transducer model type.
+_NEMO_TRANSDUCER_ALIASES = {"haas-ja"}
 
 
 def resolve_language_model(language: str, offline: bool = False) -> tuple[str, str, bool]:
@@ -951,6 +994,8 @@ def resolve_language_model(language: str, offline: bool = False) -> tuple[str, s
         model_type = ""
     if model_type in _CTC_TYPE_ALIASES:
         model_type = "nemo_ctc"
+    if model_type in _NEMO_TRANSDUCER_ALIASES:
+        model_type = "nemo_transducer"
 
     return model_type, model_dir_name, offline
 
@@ -1202,6 +1247,8 @@ def _main_impl() -> None:
     # Remap convenience CTC aliases to the sherpa-onnx nemo_ctc model type.
     if cfg.model_type in _CTC_TYPE_ALIASES:
         cfg.model_type = "nemo_ctc"
+    if cfg.model_type in _NEMO_TRANSDUCER_ALIASES:
+        cfg.model_type = "nemo_transducer"
 
     cfg.vad_model = _validate_vad(cfg.vad_type, cfg.ten_vad_model, cfg.offline, project_dir)
 
