@@ -742,17 +742,38 @@ _PUNCT_TARGET = "punct-ct-transformer-zh-en"
 
 
 def _download_haas_ja(model_dir: Path) -> None:
-    """Fetch the Haas-ja files into a temp dir next to *model_dir*, then rename."""
+    """Fetch the Haas-ja files into a staging dir next to *model_dir*, then rename.
+
+    A per-model lock file serializes concurrent downloads and the final rename.
+    Each finished file gets a ``<name>.done`` marker so a retry skips it instead
+    of letting ``_download_file`` re-fetch a complete file.
+    """
     models_dir = model_dir.parent
     models_dir.mkdir(parents=True, exist_ok=True)
-    part_dir = models_dir / f".{model_dir.name}.part"  # kept across retries so downloads resume
-    part_dir.mkdir(exist_ok=True)
-    _info("Model not found.")
-    for name in _HAAS_JA_FILES:
-        url = f"https://huggingface.co/{_HAAS_JA_REPO}/resolve/{_HAAS_JA_REVISION}/{name}"
-        dest = part_dir / name
-        _download_file(url, dest)
-    part_dir.rename(model_dir)
+    part_dir = models_dir / f".{model_dir.name}.part"
+    lock_path = models_dir / f".{model_dir.name}.lock"
+    with open(lock_path, "w") as lock_file:
+        try:
+            import fcntl
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        except ImportError:  # pragma: no cover - non-POSIX: no locking
+            pass
+        if model_dir.is_dir():  # another process finished while we waited
+            return
+        _info("Model not found.")
+        part_dir.mkdir(exist_ok=True)
+        for name in _HAAS_JA_FILES:
+            dest = part_dir / name
+            marker = part_dir / f"{name}.done"
+            if marker.exists() and dest.exists():
+                continue
+            marker.unlink(missing_ok=True)
+            url = f"https://huggingface.co/{_HAAS_JA_REPO}/resolve/{_HAAS_JA_REVISION}/{name}"
+            _download_file(url, dest)
+            marker.touch()
+        for marker in part_dir.glob("*.done"):
+            marker.unlink()
+        part_dir.rename(model_dir)
     _info(f"Model saved to '{model_dir}'.\n")
 
 

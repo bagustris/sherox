@@ -422,3 +422,15 @@ class TestParseServerArgs:
         with patch("sys.argv", ["sherox.server", "--model-type", "whisper"]):
             args = srv.parse_server_args()
         assert args.model_type == "whisper"
+
+
+class TestMainHaasJa:
+    def test_haas_ja_is_offline_nemo_transducer_with_default_dir(self):
+        with patch("sys.argv", ["sherox.server", "--model-type", "haas-ja"]), \
+             patch.object(srv, "_create_app") as create_app, \
+             patch.object(srv.uvicorn, "run"):
+            srv._main_impl()
+        cfg = create_app.call_args[0][0]
+        assert cfg.model_type == "nemo_transducer"
+        assert cfg.offline is True
+        assert Path(cfg.model_dir).name == "haas-ja-int8"

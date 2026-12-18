@@ -333,11 +333,11 @@ async def _handle_ws_online(ws: WebSocket, asr: _AppState) -> None:
 
 _OFFLINE_ONLY_TYPES = frozenset({
     "nemo_transducer", "whisper", "nemo_ctc", "sense_voice", "moonshine",
-    "fire_red_asr", "cohere_transcribe", "ja", "ja-en", "ja-en-mls-5k",
+    "fire_red_asr", "cohere_transcribe", "ja", "ja-en", "ja-en-mls-5k", "haas-ja",
 })
 _OFFLINE_ONLY_NAME_PATTERNS = (
     "parakeet", "nemo", "whisper", "sense_voice", "moonshine",
-    "fire_red_asr", "cohere", "reazonspeech",
+    "fire_red_asr", "cohere", "reazonspeech", "haas",
 )
 _MODEL_TARGET = "zipformer-en-2023"
 _PARAKEET_TARGET = "parakeet-tdt-0.6b-v2-int8"
@@ -345,6 +345,7 @@ _COHERE_TARGET = "cohere-transcribe-14-lang-int8"
 _REAZON_JA_TARGET = "reazonspeech-ja"
 _REAZON_JA_EN_TARGET = "reazonspeech-ja-en"
 _REAZON_JA_EN_MLS_TARGET = "reazonspeech-ja-en-mls-5k"
+_HAAS_JA_TARGET = "haas-ja-int8"
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -403,6 +404,8 @@ def _main_impl() -> None:
             raw_model_dir = f"models/{_REAZON_JA_EN_TARGET}"
         elif args.model_type == "ja-en-mls-5k":
             raw_model_dir = f"models/{_REAZON_JA_EN_MLS_TARGET}"
+        elif args.model_type == "haas-ja":
+            raw_model_dir = f"models/{_HAAS_JA_TARGET}"
         elif args.model_type == "cohere_transcribe":
             raw_model_dir = f"models/{_COHERE_TARGET}"
         elif (
@@ -432,6 +435,9 @@ def _main_impl() -> None:
     model_type = args.model_type
     if model_type in {"ja", "ja-en", "ja-en-mls-5k"}:
         model_type = ""
+
+    if model_type == "haas-ja":
+        model_type = "nemo_transducer"
 
     cfg = Config(
         model_dir=str(model_dir),
