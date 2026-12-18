@@ -686,6 +686,55 @@ class TestDownloadModel:
         assert "parakeet" in url
         assert "ja" in url
 
+    def test_haas_ja_downloads_pinned_hf_files(self, tmp_path):
+        urls = []
+
+        def fake_download(url, dest):
+            urls.append(url)
+            Path(dest).write_bytes(b"x")
+
+        model_dir = tmp_path / "models" / main_module._HAAS_JA_TARGET
+        with patch.object(main_module, "_download_file", side_effect=fake_download):
+            main_module._download_model(str(model_dir), "haas-ja")
+
+        assert len(urls) == len(main_module._HAAS_JA_FILES)
+        assert all(
+            u.startswith(f"https://huggingface.co/{main_module._HAAS_JA_REPO}/resolve/"
+                         f"{main_module._HAAS_JA_REVISION}/")
+            for u in urls
+        )
+        for name in main_module._HAAS_JA_FILES:
+            assert (model_dir / name).is_file()
+        assert not (tmp_path / "models" / f".{model_dir.name}.part").exists()
+
+    def test_haas_ja_retry_skips_completed_files(self, tmp_path):
+        model_dir = tmp_path / "models" / main_module._HAAS_JA_TARGET
+        calls = []
+
+        def flaky(url, dest):
+            name = url.rsplit("/", 1)[1]
+            calls.append(name)
+            if name == "encoder.data" and calls.count(name) == 1:
+                raise SystemExit(1)
+            Path(dest).write_bytes(b"x")
+
+        with patch.object(main_module, "_download_file", side_effect=flaky):
+            with pytest.raises(SystemExit):
+                main_module._download_model(str(model_dir), "haas-ja")
+            first = list(calls)
+            main_module._download_model(str(model_dir), "haas-ja")
+
+        retried = calls[len(first):]
+        assert retried == ["encoder.data", "encoder.quantized.onnx"]
+        assert sorted(p.name for p in model_dir.iterdir()) == sorted(main_module._HAAS_JA_FILES)
+
+    def test_haas_ja_skips_download_when_model_dir_appears(self, tmp_path):
+        model_dir = tmp_path / "models" / main_module._HAAS_JA_TARGET
+        model_dir.mkdir(parents=True)
+        with patch.object(main_module, "_download_file") as dl:
+            main_module._download_model(str(model_dir), "haas-ja")
+        dl.assert_not_called()
+
     def test_uses_nemo_ctc_en_medium_url_for_medium_dir_name(self, tmp_path):
         url = _run_download_model(tmp_path, main_module._NEMO_CTC_EN_MEDIUM_TARGET, "nemo_ctc")
         assert "nemo-ctc-en-conformer-medium" in url
@@ -1336,6 +1385,28 @@ class TestMain:
 
         called_dir = mock_vm.call_args[0][0]
         assert called_dir == custom_dir
+
+    def test_haas_ja_model_type_enables_offline_and_maps_to_nemo_transducer(self):
+        args = self._common_patches(None, model_type="haas-ja")
+        args.language = "ja"
+        mock_rec = MagicMock()
+
+        with patch.object(main_module, "parse_args", return_value=args), \
+             patch.object(main_module, "_validate_runtime_args"), \
+             patch.object(main_module, "_validate_model") as mock_vm, \
+             patch.object(main_module, "_validate_vad", return_value="models/silero_vad.onnx"), \
+             patch.object(main_module, "_validate_mic"), \
+             patch("sherox.asr.build_offline_recognizer", return_value=mock_rec) as mock_build, \
+             patch("sherox.asr.build_vad", return_value=MagicMock()), \
+             patch("sherox.asr.mic_stream", return_value=iter([])), \
+             patch("sherox.asr.run_offline_vad_streaming"):
+            main_module.main()
+
+        called_dir, _ = mock_vm.call_args[0]
+        assert Path(called_dir).name == main_module._HAAS_JA_TARGET
+        cfg = mock_build.call_args[0][0]
+        assert cfg.model_type == "nemo_transducer"
+        assert cfg.offline is True
 
     def test_japanese_language_uses_japanese_default_model(self):
         args = self._common_patches(None)

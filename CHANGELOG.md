@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `sherox.asr --model-type haas-ja`: Japanese ASR with Haas-ja v1.0 (FastConformer
+  TDT, 0.6B) via the unofficial community int8 sherpa-onnx conversion
+  `oboroge0/Haas-ja-v1.0-onnx-quantized`. Auto-downloads (~450 MB, pinned
+  revision) from huggingface.co into `models/haas-ja-int8`; offline-only, CPU.
 - `sherox.align`: word-level forced alignment of an existing transcript to
   audio, writing documented JSON (`schema_version` 1) with per-word
   `start`/`end`/`score`/`status`. Words that cannot be aligned are kept as
