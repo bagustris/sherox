@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ALIGN_MODEL.md`.
 
 ### Changed
+- Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja
+  export, which uses TDT and `decoder_state_dim`); `uv.lock` updated to 2.0.4.
 - Model archive downloads are now serialized per archive with a lock file
   (POSIX), so concurrent processes no longer race on the same download and
   extraction; a process that waited re-checks whether the model already exists.
