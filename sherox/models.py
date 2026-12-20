@@ -93,7 +93,7 @@ _ASR_MODELS: list[tuple[str, str, str, str, str]] = [
         "NeMo Parakeet CTC 0.6B int8 Japanese",
     ),
     (
-        "haas-ja-int8",
+        "sherpa-onnx-nemo-haas-ja-v1.0-int8",
         "ja",
         "offline",
         "~540 MB",

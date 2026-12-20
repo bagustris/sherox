@@ -435,7 +435,7 @@ class TestMainHaasJa:
     def test_haas_ja_is_offline_with_default_dir(self):
         cfg = self._run()
         assert cfg.offline is True
-        assert Path(cfg.model_dir).name == "haas-ja-int8"
+        assert Path(cfg.model_dir).name == "sherpa-onnx-nemo-haas-ja-v1.0-int8"
 
     def test_haas_ja_type_is_kept_for_validation_and_download(self):
         # The alias must reach _validate_model unchanged so a custom --model-dir

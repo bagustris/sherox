@@ -562,7 +562,7 @@ _HAAS_JA_URL = (
 )
 _HAAS_JA_ARCHIVE = "sherpa-onnx-nemo-haas-ja-v1.0-int8.tar.bz2"
 _HAAS_JA_EXTRACTED = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
-_HAAS_JA_TARGET = "haas-ja-int8"
+_HAAS_JA_TARGET = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
 
 # ── NeMo CTC English model URLs ────────────────────────────────────────────────
 # English NeMo Conformer CTC model (~158 MB). Auto-download default for

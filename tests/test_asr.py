@@ -700,7 +700,7 @@ class TestDownloadModel:
     def test_unrelated_haas_dir_name_is_not_offline_only(self):
         name = "haas-streaming-zipformer".lower()
         assert not any(p in name for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
-        assert any(p in "haas-ja-int8" for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
+        assert any(p in "sherpa-onnx-nemo-haas-ja-v1.0-int8" for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
 
     def test_uses_haas_ja_url_for_haas_ja_dir_name(self, tmp_path):
         url = _run_download_model(tmp_path, main_module._HAAS_JA_TARGET, "")
@@ -1373,8 +1373,9 @@ class TestMain:
              patch("sherox.asr.run_offline_vad_streaming"):
             main_module.main()
 
-        called_dir, _ = mock_vm.call_args[0]
+        called_dir, called_type = mock_vm.call_args[0]
         assert Path(called_dir).name == main_module._HAAS_JA_TARGET
+        assert called_type == "haas-ja"
         cfg = mock_build.call_args[0][0]
         # Alias stays intact through validation/cache; the engine maps it.
         assert cfg.model_type == "haas-ja"
