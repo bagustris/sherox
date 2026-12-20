@@ -56,7 +56,7 @@ Use these with `--offline`. Audio is VAD-segmented before recognition, which usu
 | Moonshine base | `models/sherpa-onnx-moonshine-base-en-int8` | `moonshine` | en | Better accuracy than tiny |
 | FireRedASR | `models/sherpa-onnx-fire-red-asr-large-zh-2025-02-16` | `fire_red_asr` | zh | |
 | NeMo Parakeet CTC JA | `models/parakeet-ctc-ja-int8` | `parakeet-ctc-ja` | ja | **Auto-downloaded**; default Japanese; 0.6B int8 CTC |
-| Haas-ja v1.0 | `models/haas-ja-int8` | `haas-ja` | ja | **Auto-downloaded** (~450 MB, 5 files from a pinned Hugging Face revision); NeMo TDT with KDA prediction net; [unofficial int8 ONNX conversion](https://huggingface.co/oboroge0/Haas-ja-v1.0-onnx-quantized) of [third-intelligence/Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0); CPU-only, offline |
+| Haas-ja v1.0 | `models/haas-ja-int8` | `haas-ja` | ja | **Auto-downloaded** (~540 MB); NeMo TDT 0.6B int8 exported by sherpa-onnx from [third-intelligence/Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0); offline, CPU |
 | NeMo FastConformer DE | `models/nemo-de-int8` | `nemo_ctc` | de | **Auto-downloaded** when `--lang de --offline`; German offline default |
 | ReazonSpeech JA | `models/reazonspeech-ja` | `reazonspeech-ja` | ja | **Auto-downloaded**; Japanese |
 | ReazonSpeech JA-EN | `models/reazonspeech-ja-en` | `reazonspeech-ja-en` | ja/en | **Auto-downloaded**; bilingual |
@@ -97,7 +97,7 @@ sherox.asr --mic --offline \
 # NeMo Parakeet CTC Japanese (default for --language ja)
 sherox.asr --wav audio.wav --model-type parakeet-ctc-ja
 
-# Haas-ja Japanese TDT (offline, auto-downloaded from huggingface.co)
+# Haas-ja Japanese TDT (offline, auto-downloaded)
 sherox.asr --wav audio.wav --model-type haas-ja
 
 # German streaming (online, auto-downloaded, default for --lang de)

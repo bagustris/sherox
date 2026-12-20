@@ -44,7 +44,7 @@ Usage:
     sherox.asr --mic --model-type parakeet-ctc-ja
     sherox.asr --wav path/to/audio.wav --model-type parakeet-ctc-ja
 
-    # Haas-ja Japanese TDT (offline, unofficial int8 ONNX conversion, ~450 MB):
+    # Haas-ja Japanese TDT (offline, int8, ~540 MB):
     sherox.asr --wav path/to/audio.wav --model-type haas-ja
 
     # Cohere Transcribe multilingual (offline, 14 languages):
@@ -251,7 +251,7 @@ def parse_args() -> argparse.Namespace:
             "ReazonSpeech (offline): reazonspeech-ja (Japanese), reazonspeech-ja-en (bilingual Japanese-English), "
             "reazonspeech-ja-en-mls-5k (bilingual trained on ReazonSpeech + MLS English 5k). "
             "NeMo Parakeet CTC (offline): parakeet-ctc-ja (Japanese 0.6B int8, default for --language ja). "
-            "Haas-ja (offline): haas-ja (Japanese 0.6B TDT, unofficial int8 ONNX conversion). "
+            "Haas-ja (offline): haas-ja (Japanese 0.6B TDT, int8). "
             "See https://k2-fsa.github.io/sherpa/onnx/pretrained_models/"
         ),
     )
@@ -553,20 +553,15 @@ _PARAKEET_CTC_JA_INT8_ARCHIVE = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000
 _PARAKEET_CTC_JA_INT8_EXTRACTED = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8"
 _PARAKEET_CTC_JA_INT8_TARGET = "parakeet-ctc-ja-int8"
 
-# ── Haas-ja (Japanese NeMo TDT transducer, KDA prediction network) ────────────
-# Unofficial community sherpa-onnx conversion (int8 encoder) of
-# https://huggingface.co/third-intelligence/Haas-ja-v1.0 . Runs on stock
-# sherpa-onnx as a `nemo_transducer`. Files are fetched individually from a
-# pinned revision, not an archive.
-_HAAS_JA_REPO = "oboroge0/Haas-ja-v1.0-onnx-quantized"
-_HAAS_JA_REVISION = "7f5ab0a4b1bf39db78afd6691eeecbc4f9d42e39"
-_HAAS_JA_FILES = (
-    "tokens.txt",
-    "decoder.onnx",
-    "joiner.onnx",
-    "encoder.data",
-    "encoder.quantized.onnx",
+# ── Haas-ja Japanese model URLs ───────────────────────────────────────────────
+# Third Intelligence's Haas-ja-v1.0 (NeMo TDT, 0.6B), exported to int8 ONNX by the
+# sherpa-onnx project (https://huggingface.co/csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0).
+_HAAS_JA_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    "asr-models/sherpa-onnx-nemo-haas-ja-v1.0-int8.tar.bz2"
 )
+_HAAS_JA_ARCHIVE = "sherpa-onnx-nemo-haas-ja-v1.0-int8.tar.bz2"
+_HAAS_JA_EXTRACTED = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
 _HAAS_JA_TARGET = "haas-ja-int8"
 
 # ── NeMo CTC English model URLs ────────────────────────────────────────────────
@@ -741,49 +736,9 @@ _PUNCT_EXTRACTED = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-1
 _PUNCT_TARGET = "punct-ct-transformer-zh-en"
 
 
-def _download_haas_ja(model_dir: Path) -> None:
-    """Fetch the Haas-ja files into a staging dir next to *model_dir*, then rename.
-
-    A per-model lock file serializes concurrent downloads and the final rename.
-    Each finished file gets a ``<name>.done`` marker so a retry skips it instead
-    of letting ``_download_file`` re-fetch a complete file.
-    """
-    models_dir = model_dir.parent
-    models_dir.mkdir(parents=True, exist_ok=True)
-    part_dir = models_dir / f".{model_dir.name}.part"
-    lock_path = models_dir / f".{model_dir.name}.lock"
-    with open(lock_path, "w") as lock_file:
-        try:
-            import fcntl
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-        except ImportError:  # pragma: no cover - non-POSIX: no locking
-            pass
-        if model_dir.is_dir():  # another process finished while we waited
-            return
-        _info("Model not found.")
-        part_dir.mkdir(exist_ok=True)
-        for name in _HAAS_JA_FILES:
-            dest = part_dir / name
-            marker = part_dir / f"{name}.done"
-            if marker.exists() and dest.exists():
-                continue
-            marker.unlink(missing_ok=True)
-            url = f"https://huggingface.co/{_HAAS_JA_REPO}/resolve/{_HAAS_JA_REVISION}/{name}"
-            _download_file(url, dest)
-            marker.touch()
-        for marker in part_dir.glob("*.done"):
-            marker.unlink()
-        part_dir.rename(model_dir)
-    _info(f"Model saved to '{model_dir}'.\n")
-
-
 def _download_model(model_dir: str, model_type: str) -> None:
     """Download and extract the default model for the given model_type."""
     model_dir = Path(model_dir)
-
-    if model_type == "haas-ja" or model_dir.name == _HAAS_JA_TARGET:
-        _download_haas_ja(model_dir)
-        return
 
     # ReazonSpeech Japanese model
     if model_type == "reazonspeech-ja" or model_dir.name == _REAZON_JA_TARGET:
@@ -802,6 +757,11 @@ def _download_model(model_dir: str, model_type: str) -> None:
         url = _PARAKEET_CTC_JA_INT8_URL
         archive_name = _PARAKEET_CTC_JA_INT8_ARCHIVE
         extracted_name = _PARAKEET_CTC_JA_INT8_EXTRACTED
+    # Haas-ja Japanese model
+    elif model_type == "haas-ja" or model_dir.name == _HAAS_JA_TARGET:
+        url = _HAAS_JA_URL
+        archive_name = _HAAS_JA_ARCHIVE
+        extracted_name = _HAAS_JA_EXTRACTED
     # Cohere Transcribe multilingual model
     elif model_type == "cohere_transcribe" or model_dir.name == _COHERE_TRANSCRIBE_TARGET:
         url = _COHERE_TRANSCRIBE_URL
