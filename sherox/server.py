@@ -46,6 +46,9 @@ except ImportError as _e:  # pragma: no cover
         "Run: pip install 'sherox[server]'"
     ) from _e
 
+from .asr import _HAAS_JA_TARGET
+from .asr import _OFFLINE_ONLY_NAME_PATTERNS as _ASR_OFFLINE_ONLY_NAME_PATTERNS
+from .asr import _OFFLINE_ONLY_TYPES as _ASR_OFFLINE_ONLY_TYPES
 from .asr import _validate_model as _asr_validate_model
 from .asr import _validate_vad as _asr_validate_vad
 from .asr_engine import (
@@ -333,19 +336,15 @@ async def _handle_ws_online(ws: WebSocket, asr: _AppState) -> None:
 
 _OFFLINE_ONLY_TYPES = frozenset({
     "nemo_transducer", "whisper", "nemo_ctc", "sense_voice", "moonshine",
-    "fire_red_asr", "cohere_transcribe", "ja", "ja-en", "ja-en-mls-5k", "haas-ja",
-})
-_OFFLINE_ONLY_NAME_PATTERNS = (
-    "parakeet", "nemo", "whisper", "sense_voice", "moonshine",
-    "fire_red_asr", "cohere", "reazonspeech", "haas",
-)
+    "fire_red_asr", "cohere_transcribe", "ja", "ja-en", "ja-en-mls-5k",
+}) | frozenset(_ASR_OFFLINE_ONLY_TYPES)
+_OFFLINE_ONLY_NAME_PATTERNS = _ASR_OFFLINE_ONLY_NAME_PATTERNS
 _MODEL_TARGET = "zipformer-en-2023"
 _PARAKEET_TARGET = "parakeet-tdt-0.6b-v2-int8"
 _COHERE_TARGET = "cohere-transcribe-14-lang-int8"
 _REAZON_JA_TARGET = "reazonspeech-ja"
 _REAZON_JA_EN_TARGET = "reazonspeech-ja-en"
 _REAZON_JA_EN_MLS_TARGET = "reazonspeech-ja-en-mls-5k"
-_HAAS_JA_TARGET = "haas-ja-int8"
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -435,9 +434,6 @@ def _main_impl() -> None:
     model_type = args.model_type
     if model_type in {"ja", "ja-en", "ja-en-mls-5k"}:
         model_type = ""
-
-    if model_type == "haas-ja":
-        model_type = "nemo_transducer"
 
     cfg = Config(
         model_dir=str(model_dir),

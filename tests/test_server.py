@@ -425,12 +425,33 @@ class TestParseServerArgs:
 
 
 class TestMainHaasJa:
-    def test_haas_ja_is_offline_nemo_transducer_with_default_dir(self):
-        with patch("sys.argv", ["sherox.server", "--model-type", "haas-ja"]), \
+    def _run(self, *extra):
+        with patch("sys.argv", ["sherox.server", "--model-type", "haas-ja", *extra]), \
              patch.object(srv, "_create_app") as create_app, \
              patch.object(srv.uvicorn, "run"):
             srv._main_impl()
-        cfg = create_app.call_args[0][0]
-        assert cfg.model_type == "nemo_transducer"
+        return create_app.call_args[0][0]
+
+    def test_haas_ja_is_offline_with_default_dir(self):
+        cfg = self._run()
         assert cfg.offline is True
         assert Path(cfg.model_dir).name == "haas-ja-int8"
+
+    def test_haas_ja_type_is_kept_for_validation_and_download(self):
+        # The alias must reach _validate_model unchanged so a custom --model-dir
+        # downloads Haas-ja (not Parakeet) and shares the CLI's cache key.
+        cfg = self._run("--model-dir", "/data/my-ja")
+        assert cfg.model_type == "haas-ja"
+        assert cfg.offline is True
+
+    def test_name_pattern_does_not_force_offline_for_unrelated_haas_dir(self):
+        with patch("sys.argv", ["sherox.server", "--model-dir", "/data/haas-streaming"]), \
+             patch.object(srv, "_create_app") as create_app, \
+             patch.object(srv.uvicorn, "run"):
+            srv._main_impl()
+        assert create_app.call_args[0][0].offline is False
+
+    def test_offline_constants_include_asr_ones(self):
+        from sherox import asr
+        assert set(asr._OFFLINE_ONLY_TYPES) <= set(srv._OFFLINE_ONLY_TYPES)
+        assert srv._OFFLINE_ONLY_NAME_PATTERNS == asr._OFFLINE_ONLY_NAME_PATTERNS

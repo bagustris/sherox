@@ -932,7 +932,7 @@ _OFFLINE_ONLY_TYPES = {
 }
 _OFFLINE_ONLY_NAME_PATTERNS = (
     "parakeet", "nemo", "whisper", "sense_voice", "moonshine", "fire_red_asr",
-    "cohere", "reazonspeech", "haas",
+    "cohere", "reazonspeech", "haas-ja",
 )
 
 # Convenience aliases that _resolve_default_model()/CLI users can pass, remapped
@@ -944,8 +944,6 @@ _TRANSDUCER_AUTODETECT_ALIASES = {
 }
 # Convenience aliases remapped to the sherpa-onnx nemo_ctc model type.
 _CTC_TYPE_ALIASES = {"parakeet-ctc-ja"}
-# Convenience aliases remapped to the sherpa-onnx nemo_transducer model type.
-_NEMO_TRANSDUCER_ALIASES = {"haas-ja"}
 
 
 def resolve_language_model(language: str, offline: bool = False) -> tuple[str, str, bool]:
@@ -975,8 +973,6 @@ def resolve_language_model(language: str, offline: bool = False) -> tuple[str, s
         model_type = ""
     if model_type in _CTC_TYPE_ALIASES:
         model_type = "nemo_ctc"
-    if model_type in _NEMO_TRANSDUCER_ALIASES:
-        model_type = "nemo_transducer"
 
     return model_type, model_dir_name, offline
 
@@ -1228,8 +1224,6 @@ def _main_impl() -> None:
     # Remap convenience CTC aliases to the sherpa-onnx nemo_ctc model type.
     if cfg.model_type in _CTC_TYPE_ALIASES:
         cfg.model_type = "nemo_ctc"
-    if cfg.model_type in _NEMO_TRANSDUCER_ALIASES:
-        cfg.model_type = "nemo_transducer"
 
     cfg.vad_model = _validate_vad(cfg.vad_type, cfg.ten_vad_model, cfg.offline, project_dir)
 

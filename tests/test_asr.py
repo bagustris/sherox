@@ -693,6 +693,15 @@ class TestDownloadModel:
         assert url == main_module._HAAS_JA_URL
         assert "haas-ja" in url and "int8" in url
 
+    def test_haas_ja_custom_dir_uses_haas_ja_url(self, tmp_path):
+        url = _run_download_model(tmp_path, "my-ja", "haas-ja")
+        assert url == main_module._HAAS_JA_URL
+
+    def test_unrelated_haas_dir_name_is_not_offline_only(self):
+        name = "haas-streaming-zipformer".lower()
+        assert not any(p in name for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
+        assert any(p in "haas-ja-int8" for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
+
     def test_uses_haas_ja_url_for_haas_ja_dir_name(self, tmp_path):
         url = _run_download_model(tmp_path, main_module._HAAS_JA_TARGET, "")
         assert url == main_module._HAAS_JA_URL
@@ -1348,7 +1357,7 @@ class TestMain:
         called_dir = mock_vm.call_args[0][0]
         assert called_dir == custom_dir
 
-    def test_haas_ja_model_type_enables_offline_and_maps_to_nemo_transducer(self):
+    def test_haas_ja_model_type_enables_offline_and_keeps_alias(self):
         args = self._common_patches(None, model_type="haas-ja")
         args.language = "ja"
         mock_rec = MagicMock()
@@ -1367,7 +1376,8 @@ class TestMain:
         called_dir, _ = mock_vm.call_args[0]
         assert Path(called_dir).name == main_module._HAAS_JA_TARGET
         cfg = mock_build.call_args[0][0]
-        assert cfg.model_type == "nemo_transducer"
+        # Alias stays intact through validation/cache; the engine maps it.
+        assert cfg.model_type == "haas-ja"
         assert cfg.offline is True
 
     def test_japanese_language_uses_japanese_default_model(self):
