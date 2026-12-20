@@ -530,15 +530,16 @@ class TestValidateRuntimeArgs:
 def _run_download_model(tmp_path, model_dir_name: str, model_type: str):
     """Helper: run _download_model with mocked I/O, return the URL passed to _download_file."""
     model_dir = tmp_path / model_dir_name
-    # Create the extracted directory so the rename step succeeds
     extracted_name = _extracted_name_for(model_dir_name, model_type)
     extracted_dir = tmp_path / extracted_name
-    extracted_dir.mkdir()
 
     captured_url = {}
 
     def fake_download(url, dest):
         captured_url["url"] = url
+        # "Extracted" dir appears during the download so the rename step succeeds
+        # (and so it isn't mistaken for an already-installed model beforehand).
+        extracted_dir.mkdir()
 
     with patch.object(main_module, "_download_file", side_effect=fake_download), \
          patch("tarfile.open") as mock_tar:
@@ -701,6 +702,53 @@ class TestDownloadModel:
         name = "haas-streaming-zipformer".lower()
         assert not any(p in name for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
         assert any(p in "sherpa-onnx-nemo-haas-ja-v1.0-int8" for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
+
+    def test_skips_download_when_model_dir_already_exists(self, tmp_path):
+        model_dir = tmp_path / main_module._HAAS_JA_TARGET
+        model_dir.mkdir()
+        with patch.object(main_module, "_download_file") as dl:
+            main_module._download_model(str(model_dir), "haas-ja")
+        dl.assert_not_called()
+
+    def test_concurrent_downloads_fetch_and_extract_once(self, tmp_path):
+        import io
+        import tarfile as _tarfile
+        import threading
+        import time
+
+        target = main_module._HAAS_JA_TARGET
+        extracted = main_module._HAAS_JA_EXTRACTED
+        calls = []
+
+        def fake_download(url, dest):
+            calls.append(url)
+            time.sleep(0.2)  # widen the race window
+            with _tarfile.open(dest, "w:bz2") as tf:
+                info = _tarfile.TarInfo(f"{extracted}/tokens.txt")
+                data = b"x"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+        errors = []
+        barrier = threading.Barrier(3)
+
+        def worker():
+            try:
+                barrier.wait()
+                main_module._download_model(str(tmp_path / target), "haas-ja")
+            except BaseException as exc:  # noqa: BLE001 - surface in main thread
+                errors.append(exc)
+
+        with patch.object(main_module, "_download_file", side_effect=fake_download):
+            threads = [threading.Thread(target=worker) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        assert errors == []
+        assert len(calls) == 1
+        assert (tmp_path / target / "tokens.txt").is_file()
 
     def test_uses_haas_ja_url_for_haas_ja_dir_name(self, tmp_path):
         url = _run_download_model(tmp_path, main_module._HAAS_JA_TARGET, "")

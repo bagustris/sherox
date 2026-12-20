@@ -95,7 +95,7 @@ Usage:
 """
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import sys
 import tarfile
 import tempfile
@@ -736,6 +736,19 @@ _PUNCT_EXTRACTED = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-1
 _PUNCT_TARGET = "punct-ct-transformer-zh-en"
 
 
+@contextmanager
+def _archive_lock(models_dir: Path, archive_name: str):
+    """Exclusive inter-process lock for one model archive (no-op without fcntl)."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX: no locking
+        yield
+        return
+    with open(models_dir / f".{archive_name}.lock", "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        yield
+
+
 def _download_model(model_dir: str, model_type: str) -> None:
     """Download and extract the default model for the given model_type."""
     model_dir = Path(model_dir)
@@ -833,36 +846,42 @@ def _download_model(model_dir: str, model_type: str) -> None:
     models_dir = model_dir.parent
     models_dir.mkdir(parents=True, exist_ok=True)
     archive = models_dir / archive_name
-    _info("Model not found.")
-    # Only download if the archive isn't already fully present (valid tarfile).
-    if archive.exists():
-        try:
-            with tarfile.open(archive, "r:bz2") as _tf:
-                _tf.getmembers()
-            _info(f"Archive already present: {archive.name}")
-        except Exception:  # noqa: BLE001
-            _info("Existing archive is incomplete — resuming download…")
+    # Serialize per archive: concurrent processes would otherwise write the same
+    # archive and race on extraction/rename. Keyed by archive (not model_dir)
+    # because several model dirs share one archive.
+    with _archive_lock(models_dir, archive_name):
+        if model_dir.exists():  # another process finished while we waited
+            return
+        _info("Model not found.")
+        # Only download if the archive isn't already fully present (valid tarfile).
+        if archive.exists():
+            try:
+                with tarfile.open(archive, "r:bz2") as _tf:
+                    _tf.getmembers()
+                _info(f"Archive already present: {archive.name}")
+            except Exception:  # noqa: BLE001
+                _info("Existing archive is incomplete — resuming download…")
+                _download_file(url, archive)
+        else:
             _download_file(url, archive)
-    else:
-        _download_file(url, archive)
 
-    _info("Extracting…")
-    try:
-        with tarfile.open(archive, "r:bz2") as tf:
-            if sys.version_info >= (3, 12):
-                tf.extractall(models_dir, filter="data")
-            else:  # pragma: no cover
-                tf.extractall(models_dir, members=_safe_tar_members(tf, models_dir))
-    except Exception as exc:  # noqa: BLE001
-        _error(f"Extraction failed: {exc}")
+        _info("Extracting…")
+        try:
+            with tarfile.open(archive, "r:bz2") as tf:
+                if sys.version_info >= (3, 12):
+                    tf.extractall(models_dir, filter="data")
+                else:  # pragma: no cover
+                    tf.extractall(models_dir, members=_safe_tar_members(tf, models_dir))
+        except Exception as exc:  # noqa: BLE001
+            _error(f"Extraction failed: {exc}")
 
-    extracted = models_dir / extracted_name
-    if not extracted.is_dir():
-        _error(f"Expected extracted directory '{extracted_name}' not found.")
+        extracted = models_dir / extracted_name
+        if not extracted.is_dir():
+            _error(f"Expected extracted directory '{extracted_name}' not found.")
 
-    extracted.rename(model_dir)
-    archive.unlink(missing_ok=True)
-    _info(f"Model saved to '{model_dir}'.\n")
+        extracted.rename(model_dir)
+        archive.unlink(missing_ok=True)
+        _info(f"Model saved to '{model_dir}'.\n")
 
 
 def _validate_model(model_dir: str, model_type: str) -> None:
