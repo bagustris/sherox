@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Model archive downloads are now serialized per archive with a lock file
   (POSIX), so concurrent processes no longer race on the same download and
   extraction; a process that waited re-checks whether the model already exists.
+  Archives are extracted into a hidden staging directory and published with a
+  single rename, so an interrupted download never leaves a half-extracted model
+  directory that later runs would accept.
 - `download_file` now times out stalled connections (60 s), fails when a
   transfer ends short of the advertised size (the partial file is kept so a
   retry resumes), and accepts `to_stderr=True` to keep stdout clean.

@@ -96,6 +96,7 @@ Usage:
 
 import argparse
 from contextlib import contextmanager, nullcontext
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -866,20 +867,29 @@ def _download_model(model_dir: str, model_type: str) -> None:
             _download_file(url, archive)
 
         _info("Extracting…")
+        # Extract into a staging dir and publish with one rename, so model_dir never
+        # exists half-written (ensure_model() accepts any existing directory) and an
+        # interrupted extraction leaves nothing behind to be mistaken for a model.
+        staging = models_dir / f".{archive_name}.extract"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
         try:
-            with tarfile.open(archive, "r:bz2") as tf:
-                if sys.version_info >= (3, 12):
-                    tf.extractall(models_dir, filter="data")
-                else:  # pragma: no cover
-                    tf.extractall(models_dir, members=_safe_tar_members(tf, models_dir))
-        except Exception as exc:  # noqa: BLE001
-            _error(f"Extraction failed: {exc}")
+            try:
+                with tarfile.open(archive, "r:bz2") as tf:
+                    if sys.version_info >= (3, 12):
+                        tf.extractall(staging, filter="data")
+                    else:  # pragma: no cover
+                        tf.extractall(staging, members=_safe_tar_members(tf, staging))
+            except Exception as exc:  # noqa: BLE001
+                _error(f"Extraction failed: {exc}")
 
-        extracted = models_dir / extracted_name
-        if not extracted.is_dir():
-            _error(f"Expected extracted directory '{extracted_name}' not found.")
+            extracted = staging / extracted_name
+            if not extracted.is_dir():
+                _error(f"Expected extracted directory '{extracted_name}' not found.")
 
-        extracted.rename(model_dir)
+            extracted.rename(model_dir)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
         archive.unlink(missing_ok=True)
         _info(f"Model saved to '{model_dir}'.\n")
 

@@ -531,19 +531,21 @@ def _run_download_model(tmp_path, model_dir_name: str, model_type: str):
     """Helper: run _download_model with mocked I/O, return the URL passed to _download_file."""
     model_dir = tmp_path / model_dir_name
     extracted_name = _extracted_name_for(model_dir_name, model_type)
-    extracted_dir = tmp_path / extracted_name
 
     captured_url = {}
 
     def fake_download(url, dest):
         captured_url["url"] = url
-        # "Extracted" dir appears during the download so the rename step succeeds
-        # (and so it isn't mistaken for an already-installed model beforehand).
-        extracted_dir.mkdir()
+
+    def fake_extractall(path, **kwargs):
+        # The archive "extracts" into the staging dir the code passes in.
+        (Path(path) / extracted_name).mkdir(parents=True)
 
     with patch.object(main_module, "_download_file", side_effect=fake_download), \
          patch("tarfile.open") as mock_tar:
-        mock_tar.return_value.__enter__ = MagicMock(return_value=MagicMock())
+        tar = MagicMock()
+        tar.extractall.side_effect = fake_extractall
+        mock_tar.return_value.__enter__ = MagicMock(return_value=tar)
         mock_tar.return_value.__exit__ = MagicMock(return_value=False)
         main_module._download_model(str(model_dir), model_type)
 
@@ -602,13 +604,14 @@ class TestDownloadModel:
 
     def test_archive_deleted_after_extraction(self, tmp_path):
         model_dir = tmp_path / main_module._MODEL_TARGET
-        extracted_dir = tmp_path / main_module._MODEL_EXTRACTED
-        extracted_dir.mkdir()
         archive = tmp_path / main_module._MODEL_ARCHIVE
+        tar = MagicMock()
+        tar.extractall.side_effect = lambda path, **kw: (
+            Path(path) / main_module._MODEL_EXTRACTED).mkdir()
 
         with patch.object(main_module, "_download_file"), \
              patch("tarfile.open") as mock_tar:
-            mock_tar.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_tar.return_value.__enter__ = MagicMock(return_value=tar)
             mock_tar.return_value.__exit__ = MagicMock(return_value=False)
             main_module._download_model(str(model_dir), "")
 
@@ -709,6 +712,65 @@ class TestDownloadModel:
         with patch.object(main_module, "_download_file") as dl:
             main_module._download_model(str(model_dir), "haas-ja")
         dl.assert_not_called()
+
+    def test_interrupted_extraction_leaves_no_model_dir(self, tmp_path):
+        import io
+        import tarfile as _tarfile
+
+        target = main_module._HAAS_JA_TARGET
+        extracted = main_module._HAAS_JA_EXTRACTED
+
+        def fake_download(url, dest):
+            with _tarfile.open(dest, "w:bz2") as tf:
+                info = _tarfile.TarInfo(f"{extracted}/tokens.txt")
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"x"))
+
+        real_extractall = _tarfile.TarFile.extractall
+
+        def partial_then_fail(self, path=".", *args, **kwargs):
+            real_extractall(self, path, *args, **kwargs)  # files land in staging
+            raise OSError("disk full")
+
+        from sherox import SherpaError
+        with patch.object(main_module, "_download_file", side_effect=fake_download), \
+             patch.object(_tarfile.TarFile, "extractall", partial_then_fail):
+            with pytest.raises(SherpaError):
+                main_module._download_model(str(tmp_path / target), "haas-ja")
+
+        assert not (tmp_path / target).exists()
+        assert not (tmp_path / f".{main_module._HAAS_JA_ARCHIVE}.extract").exists()
+
+    def test_extraction_is_staged_not_written_to_model_dir(self, tmp_path):
+        # The final dir must not exist while extraction is running, even when the
+        # extracted name equals the target name (e.g. Haas-ja, Whisper).
+        import io
+        import tarfile as _tarfile
+
+        target = main_module._HAAS_JA_TARGET
+        extracted = main_module._HAAS_JA_EXTRACTED
+        seen = {}
+
+        def fake_download(url, dest):
+            with _tarfile.open(dest, "w:bz2") as tf:
+                info = _tarfile.TarInfo(f"{extracted}/tokens.txt")
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"x"))
+
+        real_extractall = _tarfile.TarFile.extractall
+
+        def spy(self, path=".", *args, **kwargs):
+            real_extractall(self, path, *args, **kwargs)
+            seen["model_dir_exists"] = (tmp_path / target).exists()
+            seen["path"] = Path(path)
+
+        with patch.object(main_module, "_download_file", side_effect=fake_download), \
+             patch.object(_tarfile.TarFile, "extractall", spy):
+            main_module._download_model(str(tmp_path / target), "haas-ja")
+
+        assert seen["model_dir_exists"] is False
+        assert seen["path"] != tmp_path
+        assert (tmp_path / target / "tokens.txt").is_file()
 
     def test_concurrent_downloads_fetch_and_extract_once(self, tmp_path):
         import io
