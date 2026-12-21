@@ -44,7 +44,7 @@ Usage:
     sherox.asr --mic --model-type parakeet-ctc-ja
     sherox.asr --wav path/to/audio.wav --model-type parakeet-ctc-ja
 
-    # Haas-ja Japanese TDT (offline, unofficial int8 ONNX conversion, ~450 MB):
+    # Haas-ja Japanese TDT (offline, int8, ~540 MB):
     sherox.asr --wav path/to/audio.wav --model-type haas-ja
 
     # Cohere Transcribe multilingual (offline, 14 languages):
@@ -95,7 +95,8 @@ Usage:
 """
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -251,7 +252,7 @@ def parse_args() -> argparse.Namespace:
             "ReazonSpeech (offline): reazonspeech-ja (Japanese), reazonspeech-ja-en (bilingual Japanese-English), "
             "reazonspeech-ja-en-mls-5k (bilingual trained on ReazonSpeech + MLS English 5k). "
             "NeMo Parakeet CTC (offline): parakeet-ctc-ja (Japanese 0.6B int8, default for --language ja). "
-            "Haas-ja (offline): haas-ja (Japanese 0.6B TDT, unofficial int8 ONNX conversion). "
+            "Haas-ja (offline): haas-ja (Japanese 0.6B TDT, int8). "
             "See https://k2-fsa.github.io/sherpa/onnx/pretrained_models/"
         ),
     )
@@ -553,21 +554,16 @@ _PARAKEET_CTC_JA_INT8_ARCHIVE = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000
 _PARAKEET_CTC_JA_INT8_EXTRACTED = "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8"
 _PARAKEET_CTC_JA_INT8_TARGET = "parakeet-ctc-ja-int8"
 
-# ── Haas-ja (Japanese NeMo TDT transducer, KDA prediction network) ────────────
-# Unofficial community sherpa-onnx conversion (int8 encoder) of
-# https://huggingface.co/third-intelligence/Haas-ja-v1.0 . Runs on stock
-# sherpa-onnx as a `nemo_transducer`. Files are fetched individually from a
-# pinned revision, not an archive.
-_HAAS_JA_REPO = "oboroge0/Haas-ja-v1.0-onnx-quantized"
-_HAAS_JA_REVISION = "7f5ab0a4b1bf39db78afd6691eeecbc4f9d42e39"
-_HAAS_JA_FILES = (
-    "tokens.txt",
-    "decoder.onnx",
-    "joiner.onnx",
-    "encoder.data",
-    "encoder.quantized.onnx",
+# ── Haas-ja Japanese model URLs ───────────────────────────────────────────────
+# Third Intelligence's Haas-ja-v1.0 (NeMo TDT, 0.6B), exported to int8 ONNX by the
+# sherpa-onnx project (https://huggingface.co/csukuangfj/sherpa-onnx-nemo-haas-ja-v1.0).
+_HAAS_JA_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+    "asr-models/sherpa-onnx-nemo-haas-ja-v1.0-int8.tar.bz2"
 )
-_HAAS_JA_TARGET = "haas-ja-int8"
+_HAAS_JA_ARCHIVE = "sherpa-onnx-nemo-haas-ja-v1.0-int8.tar.bz2"
+_HAAS_JA_EXTRACTED = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
+_HAAS_JA_TARGET = "sherpa-onnx-nemo-haas-ja-v1.0-int8"
 
 # ── NeMo CTC English model URLs ────────────────────────────────────────────────
 # English NeMo Conformer CTC model (~158 MB). Auto-download default for
@@ -741,49 +737,22 @@ _PUNCT_EXTRACTED = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-1
 _PUNCT_TARGET = "punct-ct-transformer-zh-en"
 
 
-def _download_haas_ja(model_dir: Path) -> None:
-    """Fetch the Haas-ja files into a staging dir next to *model_dir*, then rename.
-
-    A per-model lock file serializes concurrent downloads and the final rename.
-    Each finished file gets a ``<name>.done`` marker so a retry skips it instead
-    of letting ``_download_file`` re-fetch a complete file.
-    """
-    models_dir = model_dir.parent
-    models_dir.mkdir(parents=True, exist_ok=True)
-    part_dir = models_dir / f".{model_dir.name}.part"
-    lock_path = models_dir / f".{model_dir.name}.lock"
-    with open(lock_path, "w") as lock_file:
-        try:
-            import fcntl
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-        except ImportError:  # pragma: no cover - non-POSIX: no locking
-            pass
-        if model_dir.is_dir():  # another process finished while we waited
-            return
-        _info("Model not found.")
-        part_dir.mkdir(exist_ok=True)
-        for name in _HAAS_JA_FILES:
-            dest = part_dir / name
-            marker = part_dir / f"{name}.done"
-            if marker.exists() and dest.exists():
-                continue
-            marker.unlink(missing_ok=True)
-            url = f"https://huggingface.co/{_HAAS_JA_REPO}/resolve/{_HAAS_JA_REVISION}/{name}"
-            _download_file(url, dest)
-            marker.touch()
-        for marker in part_dir.glob("*.done"):
-            marker.unlink()
-        part_dir.rename(model_dir)
-    _info(f"Model saved to '{model_dir}'.\n")
+@contextmanager
+def _archive_lock(models_dir: Path, archive_name: str):
+    """Exclusive inter-process lock for one model archive (no-op without fcntl)."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX: no locking
+        yield
+        return
+    with open(models_dir / f".{archive_name}.lock", "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        yield
 
 
 def _download_model(model_dir: str, model_type: str) -> None:
     """Download and extract the default model for the given model_type."""
     model_dir = Path(model_dir)
-
-    if model_type == "haas-ja" or model_dir.name == _HAAS_JA_TARGET:
-        _download_haas_ja(model_dir)
-        return
 
     # ReazonSpeech Japanese model
     if model_type == "reazonspeech-ja" or model_dir.name == _REAZON_JA_TARGET:
@@ -802,6 +771,11 @@ def _download_model(model_dir: str, model_type: str) -> None:
         url = _PARAKEET_CTC_JA_INT8_URL
         archive_name = _PARAKEET_CTC_JA_INT8_ARCHIVE
         extracted_name = _PARAKEET_CTC_JA_INT8_EXTRACTED
+    # Haas-ja Japanese model
+    elif model_type == "haas-ja" or model_dir.name == _HAAS_JA_TARGET:
+        url = _HAAS_JA_URL
+        archive_name = _HAAS_JA_ARCHIVE
+        extracted_name = _HAAS_JA_EXTRACTED
     # Cohere Transcribe multilingual model
     elif model_type == "cohere_transcribe" or model_dir.name == _COHERE_TRANSCRIBE_TARGET:
         url = _COHERE_TRANSCRIBE_URL
@@ -873,36 +847,51 @@ def _download_model(model_dir: str, model_type: str) -> None:
     models_dir = model_dir.parent
     models_dir.mkdir(parents=True, exist_ok=True)
     archive = models_dir / archive_name
-    _info("Model not found.")
-    # Only download if the archive isn't already fully present (valid tarfile).
-    if archive.exists():
-        try:
-            with tarfile.open(archive, "r:bz2") as _tf:
-                _tf.getmembers()
-            _info(f"Archive already present: {archive.name}")
-        except Exception:  # noqa: BLE001
-            _info("Existing archive is incomplete — resuming download…")
+    # Serialize per archive: concurrent processes would otherwise write the same
+    # archive and race on extraction/rename. Keyed by archive (not model_dir)
+    # because several model dirs share one archive.
+    with _archive_lock(models_dir, archive_name):
+        if model_dir.exists():  # another process finished while we waited
+            return
+        _info("Model not found.")
+        # Only download if the archive isn't already fully present (valid tarfile).
+        if archive.exists():
+            try:
+                with tarfile.open(archive, "r:bz2") as _tf:
+                    _tf.getmembers()
+                _info(f"Archive already present: {archive.name}")
+            except Exception:  # noqa: BLE001
+                _info("Existing archive is incomplete — resuming download…")
+                _download_file(url, archive)
+        else:
             _download_file(url, archive)
-    else:
-        _download_file(url, archive)
 
-    _info("Extracting…")
-    try:
-        with tarfile.open(archive, "r:bz2") as tf:
-            if sys.version_info >= (3, 12):
-                tf.extractall(models_dir, filter="data")
-            else:  # pragma: no cover
-                tf.extractall(models_dir, members=_safe_tar_members(tf, models_dir))
-    except Exception as exc:  # noqa: BLE001
-        _error(f"Extraction failed: {exc}")
+        _info("Extracting…")
+        # Extract into a staging dir and publish with one rename, so model_dir never
+        # exists half-written (ensure_model() accepts any existing directory) and an
+        # interrupted extraction leaves nothing behind to be mistaken for a model.
+        staging = models_dir / f".{archive_name}.extract"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
+        try:
+            try:
+                with tarfile.open(archive, "r:bz2") as tf:
+                    if sys.version_info >= (3, 12):
+                        tf.extractall(staging, filter="data")
+                    else:  # pragma: no cover
+                        tf.extractall(staging, members=_safe_tar_members(tf, staging))
+            except Exception as exc:  # noqa: BLE001
+                _error(f"Extraction failed: {exc}")
 
-    extracted = models_dir / extracted_name
-    if not extracted.is_dir():
-        _error(f"Expected extracted directory '{extracted_name}' not found.")
+            extracted = staging / extracted_name
+            if not extracted.is_dir():
+                _error(f"Expected extracted directory '{extracted_name}' not found.")
 
-    extracted.rename(model_dir)
-    archive.unlink(missing_ok=True)
-    _info(f"Model saved to '{model_dir}'.\n")
+            extracted.rename(model_dir)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        archive.unlink(missing_ok=True)
+        _info(f"Model saved to '{model_dir}'.\n")
 
 
 def _validate_model(model_dir: str, model_type: str) -> None:
@@ -972,7 +961,7 @@ _OFFLINE_ONLY_TYPES = {
 }
 _OFFLINE_ONLY_NAME_PATTERNS = (
     "parakeet", "nemo", "whisper", "sense_voice", "moonshine", "fire_red_asr",
-    "cohere", "reazonspeech", "haas",
+    "cohere", "reazonspeech", "haas-ja",
 )
 
 # Convenience aliases that _resolve_default_model()/CLI users can pass, remapped
@@ -984,8 +973,6 @@ _TRANSDUCER_AUTODETECT_ALIASES = {
 }
 # Convenience aliases remapped to the sherpa-onnx nemo_ctc model type.
 _CTC_TYPE_ALIASES = {"parakeet-ctc-ja"}
-# Convenience aliases remapped to the sherpa-onnx nemo_transducer model type.
-_NEMO_TRANSDUCER_ALIASES = {"haas-ja"}
 
 
 def resolve_language_model(language: str, offline: bool = False) -> tuple[str, str, bool]:
@@ -1015,8 +1002,6 @@ def resolve_language_model(language: str, offline: bool = False) -> tuple[str, s
         model_type = ""
     if model_type in _CTC_TYPE_ALIASES:
         model_type = "nemo_ctc"
-    if model_type in _NEMO_TRANSDUCER_ALIASES:
-        model_type = "nemo_transducer"
 
     return model_type, model_dir_name, offline
 
@@ -1268,8 +1253,6 @@ def _main_impl() -> None:
     # Remap convenience CTC aliases to the sherpa-onnx nemo_ctc model type.
     if cfg.model_type in _CTC_TYPE_ALIASES:
         cfg.model_type = "nemo_ctc"
-    if cfg.model_type in _NEMO_TRANSDUCER_ALIASES:
-        cfg.model_type = "nemo_transducer"
 
     cfg.vad_model = _validate_vad(cfg.vad_type, cfg.ten_vad_model, cfg.offline, project_dir)
 

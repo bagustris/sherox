@@ -1,4 +1,4 @@
-sherpa-onnx>=1.12.28
+sherpa-onnx>=2.0.4
 sounddevice>=0.5.5
 soundfile>=0.13.1
 numpy>=2.2.6

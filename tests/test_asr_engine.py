@@ -240,6 +240,26 @@ class TestBuildOfflineRecognizer:
 
         mock_cls.from_transducer.assert_called_once()
 
+    def test_haas_ja_maps_to_nemo_transducer_with_archive_layout(self, tmp_path):
+        # File names as shipped in sherpa-onnx-nemo-haas-ja-v1.0-int8.tar.bz2
+        _touch_files(
+            tmp_path, "tokens.txt", "bpe.vocab", "encoder.int8.onnx",
+            "decoder.int8.onnx", "joiner.int8.onnx",
+        )
+        cfg = Config(model_dir=str(tmp_path), model_type="haas-ja")
+
+        with patch("sherox.asr_engine.sherpa_onnx.OfflineRecognizer") as mock_cls:
+            mock_cls.from_transducer.return_value = MagicMock()
+            asr_engine.build_offline_recognizer(cfg)
+
+        _, kwargs = mock_cls.from_transducer.call_args
+        assert kwargs["model_type"] == "nemo_transducer"
+        assert kwargs["encoder"].endswith("encoder.int8.onnx")
+        assert kwargs["decoder"].endswith("decoder.int8.onnx")
+        assert kwargs["joiner"].endswith("joiner.int8.onnx")
+        assert kwargs["tokens"].endswith("tokens.txt")
+        assert cfg.model_type == "haas-ja"
+
     def test_whisper_route(self, tmp_path):
         _touch_files(tmp_path, "tokens.txt", "encoder.onnx", "decoder.onnx")
         cfg = Config(model_dir=str(tmp_path), model_type="whisper", language="en")

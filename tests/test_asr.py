@@ -530,19 +530,22 @@ class TestValidateRuntimeArgs:
 def _run_download_model(tmp_path, model_dir_name: str, model_type: str):
     """Helper: run _download_model with mocked I/O, return the URL passed to _download_file."""
     model_dir = tmp_path / model_dir_name
-    # Create the extracted directory so the rename step succeeds
     extracted_name = _extracted_name_for(model_dir_name, model_type)
-    extracted_dir = tmp_path / extracted_name
-    extracted_dir.mkdir()
 
     captured_url = {}
 
     def fake_download(url, dest):
         captured_url["url"] = url
 
+    def fake_extractall(path, **kwargs):
+        # The archive "extracts" into the staging dir the code passes in.
+        (Path(path) / extracted_name).mkdir(parents=True)
+
     with patch.object(main_module, "_download_file", side_effect=fake_download), \
          patch("tarfile.open") as mock_tar:
-        mock_tar.return_value.__enter__ = MagicMock(return_value=MagicMock())
+        tar = MagicMock()
+        tar.extractall.side_effect = fake_extractall
+        mock_tar.return_value.__enter__ = MagicMock(return_value=tar)
         mock_tar.return_value.__exit__ = MagicMock(return_value=False)
         main_module._download_model(str(model_dir), model_type)
 
@@ -559,6 +562,8 @@ def _extracted_name_for(model_dir_name: str, model_type: str) -> str:
         return main_module._REAZON_JA_EN_EXTRACTED
     if model_type == "parakeet-ctc-ja" or model_dir_name == main_module._PARAKEET_CTC_JA_INT8_TARGET:
         return main_module._PARAKEET_CTC_JA_INT8_EXTRACTED
+    if model_type == "haas-ja" or model_dir_name == main_module._HAAS_JA_TARGET:
+        return main_module._HAAS_JA_EXTRACTED
     if model_type == "cohere_transcribe" or model_dir_name == main_module._COHERE_TRANSCRIBE_TARGET:
         return main_module._COHERE_TRANSCRIBE_EXTRACTED
     if model_dir_name == main_module._WHISPER_LARGE_V3_TARGET:
@@ -599,13 +604,14 @@ class TestDownloadModel:
 
     def test_archive_deleted_after_extraction(self, tmp_path):
         model_dir = tmp_path / main_module._MODEL_TARGET
-        extracted_dir = tmp_path / main_module._MODEL_EXTRACTED
-        extracted_dir.mkdir()
         archive = tmp_path / main_module._MODEL_ARCHIVE
+        tar = MagicMock()
+        tar.extractall.side_effect = lambda path, **kw: (
+            Path(path) / main_module._MODEL_EXTRACTED).mkdir()
 
         with patch.object(main_module, "_download_file"), \
              patch("tarfile.open") as mock_tar:
-            mock_tar.return_value.__enter__ = MagicMock(return_value=MagicMock())
+            mock_tar.return_value.__enter__ = MagicMock(return_value=tar)
             mock_tar.return_value.__exit__ = MagicMock(return_value=False)
             main_module._download_model(str(model_dir), "")
 
@@ -686,54 +692,129 @@ class TestDownloadModel:
         assert "parakeet" in url
         assert "ja" in url
 
-    def test_haas_ja_downloads_pinned_hf_files(self, tmp_path):
-        urls = []
+    def test_uses_haas_ja_url_for_haas_ja_model_type(self, tmp_path):
+        url = _run_download_model(tmp_path, main_module._HAAS_JA_TARGET, "haas-ja")
+        assert url == main_module._HAAS_JA_URL
+        assert "haas-ja" in url and "int8" in url
 
-        def fake_download(url, dest):
-            urls.append(url)
-            Path(dest).write_bytes(b"x")
+    def test_haas_ja_custom_dir_uses_haas_ja_url(self, tmp_path):
+        url = _run_download_model(tmp_path, "my-ja", "haas-ja")
+        assert url == main_module._HAAS_JA_URL
 
-        model_dir = tmp_path / "models" / main_module._HAAS_JA_TARGET
-        with patch.object(main_module, "_download_file", side_effect=fake_download):
-            main_module._download_model(str(model_dir), "haas-ja")
+    def test_unrelated_haas_dir_name_is_not_offline_only(self):
+        name = "haas-streaming-zipformer".lower()
+        assert not any(p in name for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
+        assert any(p in "sherpa-onnx-nemo-haas-ja-v1.0-int8" for p in main_module._OFFLINE_ONLY_NAME_PATTERNS)
 
-        assert len(urls) == len(main_module._HAAS_JA_FILES)
-        assert all(
-            u.startswith(f"https://huggingface.co/{main_module._HAAS_JA_REPO}/resolve/"
-                         f"{main_module._HAAS_JA_REVISION}/")
-            for u in urls
-        )
-        for name in main_module._HAAS_JA_FILES:
-            assert (model_dir / name).is_file()
-        assert not (tmp_path / "models" / f".{model_dir.name}.part").exists()
-
-    def test_haas_ja_retry_skips_completed_files(self, tmp_path):
-        model_dir = tmp_path / "models" / main_module._HAAS_JA_TARGET
-        calls = []
-
-        def flaky(url, dest):
-            name = url.rsplit("/", 1)[1]
-            calls.append(name)
-            if name == "encoder.data" and calls.count(name) == 1:
-                raise SystemExit(1)
-            Path(dest).write_bytes(b"x")
-
-        with patch.object(main_module, "_download_file", side_effect=flaky):
-            with pytest.raises(SystemExit):
-                main_module._download_model(str(model_dir), "haas-ja")
-            first = list(calls)
-            main_module._download_model(str(model_dir), "haas-ja")
-
-        retried = calls[len(first):]
-        assert retried == ["encoder.data", "encoder.quantized.onnx"]
-        assert sorted(p.name for p in model_dir.iterdir()) == sorted(main_module._HAAS_JA_FILES)
-
-    def test_haas_ja_skips_download_when_model_dir_appears(self, tmp_path):
-        model_dir = tmp_path / "models" / main_module._HAAS_JA_TARGET
-        model_dir.mkdir(parents=True)
+    def test_skips_download_when_model_dir_already_exists(self, tmp_path):
+        model_dir = tmp_path / main_module._HAAS_JA_TARGET
+        model_dir.mkdir()
         with patch.object(main_module, "_download_file") as dl:
             main_module._download_model(str(model_dir), "haas-ja")
         dl.assert_not_called()
+
+    def test_interrupted_extraction_leaves_no_model_dir(self, tmp_path):
+        import io
+        import tarfile as _tarfile
+
+        target = main_module._HAAS_JA_TARGET
+        extracted = main_module._HAAS_JA_EXTRACTED
+
+        def fake_download(url, dest):
+            with _tarfile.open(dest, "w:bz2") as tf:
+                info = _tarfile.TarInfo(f"{extracted}/tokens.txt")
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"x"))
+
+        real_extractall = _tarfile.TarFile.extractall
+
+        def partial_then_fail(self, path=".", *args, **kwargs):
+            real_extractall(self, path, *args, **kwargs)  # files land in staging
+            raise OSError("disk full")
+
+        from sherox import SherpaError
+        with patch.object(main_module, "_download_file", side_effect=fake_download), \
+             patch.object(_tarfile.TarFile, "extractall", partial_then_fail):
+            with pytest.raises(SherpaError):
+                main_module._download_model(str(tmp_path / target), "haas-ja")
+
+        assert not (tmp_path / target).exists()
+        assert not (tmp_path / f".{main_module._HAAS_JA_ARCHIVE}.extract").exists()
+
+    def test_extraction_is_staged_not_written_to_model_dir(self, tmp_path):
+        # The final dir must not exist while extraction is running, even when the
+        # extracted name equals the target name (e.g. Haas-ja, Whisper).
+        import io
+        import tarfile as _tarfile
+
+        target = main_module._HAAS_JA_TARGET
+        extracted = main_module._HAAS_JA_EXTRACTED
+        seen = {}
+
+        def fake_download(url, dest):
+            with _tarfile.open(dest, "w:bz2") as tf:
+                info = _tarfile.TarInfo(f"{extracted}/tokens.txt")
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"x"))
+
+        real_extractall = _tarfile.TarFile.extractall
+
+        def spy(self, path=".", *args, **kwargs):
+            real_extractall(self, path, *args, **kwargs)
+            seen["model_dir_exists"] = (tmp_path / target).exists()
+            seen["path"] = Path(path)
+
+        with patch.object(main_module, "_download_file", side_effect=fake_download), \
+             patch.object(_tarfile.TarFile, "extractall", spy):
+            main_module._download_model(str(tmp_path / target), "haas-ja")
+
+        assert seen["model_dir_exists"] is False
+        assert seen["path"] != tmp_path
+        assert (tmp_path / target / "tokens.txt").is_file()
+
+    def test_concurrent_downloads_fetch_and_extract_once(self, tmp_path):
+        import io
+        import tarfile as _tarfile
+        import threading
+        import time
+
+        target = main_module._HAAS_JA_TARGET
+        extracted = main_module._HAAS_JA_EXTRACTED
+        calls = []
+
+        def fake_download(url, dest):
+            calls.append(url)
+            time.sleep(0.2)  # widen the race window
+            with _tarfile.open(dest, "w:bz2") as tf:
+                info = _tarfile.TarInfo(f"{extracted}/tokens.txt")
+                data = b"x"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+        errors = []
+        barrier = threading.Barrier(3)
+
+        def worker():
+            try:
+                barrier.wait()
+                main_module._download_model(str(tmp_path / target), "haas-ja")
+            except BaseException as exc:  # noqa: BLE001 - surface in main thread
+                errors.append(exc)
+
+        with patch.object(main_module, "_download_file", side_effect=fake_download):
+            threads = [threading.Thread(target=worker) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        assert errors == []
+        assert len(calls) == 1
+        assert (tmp_path / target / "tokens.txt").is_file()
+
+    def test_uses_haas_ja_url_for_haas_ja_dir_name(self, tmp_path):
+        url = _run_download_model(tmp_path, main_module._HAAS_JA_TARGET, "")
+        assert url == main_module._HAAS_JA_URL
 
     def test_uses_nemo_ctc_en_medium_url_for_medium_dir_name(self, tmp_path):
         url = _run_download_model(tmp_path, main_module._NEMO_CTC_EN_MEDIUM_TARGET, "nemo_ctc")
@@ -1386,7 +1467,7 @@ class TestMain:
         called_dir = mock_vm.call_args[0][0]
         assert called_dir == custom_dir
 
-    def test_haas_ja_model_type_enables_offline_and_maps_to_nemo_transducer(self):
+    def test_haas_ja_model_type_enables_offline_and_keeps_alias(self):
         args = self._common_patches(None, model_type="haas-ja")
         args.language = "ja"
         mock_rec = MagicMock()
@@ -1402,10 +1483,12 @@ class TestMain:
              patch("sherox.asr.run_offline_vad_streaming"):
             main_module.main()
 
-        called_dir, _ = mock_vm.call_args[0]
+        called_dir, called_type = mock_vm.call_args[0]
         assert Path(called_dir).name == main_module._HAAS_JA_TARGET
+        assert called_type == "haas-ja"
         cfg = mock_build.call_args[0][0]
-        assert cfg.model_type == "nemo_transducer"
+        # Alias stays intact through validation/cache; the engine maps it.
+        assert cfg.model_type == "haas-ja"
         assert cfg.offline is True
 
     def test_japanese_language_uses_japanese_default_model(self):

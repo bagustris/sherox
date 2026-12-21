@@ -93,11 +93,11 @@ _ASR_MODELS: list[tuple[str, str, str, str, str]] = [
         "NeMo Parakeet CTC 0.6B int8 Japanese",
     ),
     (
-        "haas-ja-int8",
+        "sherpa-onnx-nemo-haas-ja-v1.0-int8",
         "ja",
         "offline",
-        "~450 MB",
-        "Haas-ja v1.0 TDT int8 (unofficial ONNX conversion)",
+        "~540 MB",
+        "Haas-ja v1.0 NeMo TDT 0.6B int8 Japanese",
     ),
     (
         "cohere-transcribe-14-lang-int8",

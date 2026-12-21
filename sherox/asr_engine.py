@@ -102,6 +102,9 @@ _ONLINE_ZIPFORMER2_CTC = {"zipformer2_ctc"}
 _OFFLINE_PARAFORMER = {"paraformer"}
 _OFFLINE_WHISPER = {"whisper"}
 _OFFLINE_NEMO_CTC = {"nemo_ctc"}
+# Convenience aliases sherpa-onnx's from_transducer() doesn't accept; mapped to
+# nemo_transducer here (not by callers) so validation/download/cache see the alias.
+_NEMO_TRANSDUCER_ALIASES = {"haas-ja"}
 _OFFLINE_CTC = {"ctc"}
 _OFFLINE_SENSE_VOICE = {"sense_voice"}
 _OFFLINE_MOONSHINE = {"moonshine"}
@@ -304,7 +307,7 @@ def build_offline_recognizer(cfg: Config):
         sample_rate=cfg.sample_rate,
         feature_dim=80,
         decoding_method="greedy_search",
-        model_type=cfg.model_type,
+        model_type="nemo_transducer" if mt in _NEMO_TRANSDUCER_ALIASES else cfg.model_type,
         provider=cfg.device,
     )
 

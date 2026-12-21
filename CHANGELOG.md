@@ -8,10 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `sherox.asr --model-type haas-ja`: Japanese ASR with Haas-ja v1.0 (FastConformer
-  TDT, 0.6B) via the unofficial community int8 sherpa-onnx conversion
-  `oboroge0/Haas-ja-v1.0-onnx-quantized`. Auto-downloads (~450 MB, pinned
-  revision) from huggingface.co into `models/haas-ja-int8`; offline-only, CPU.
+- `sherox.asr --model-type haas-ja`: Japanese ASR with Haas-ja v1.0 (NeMo TDT,
+  0.6B) using the int8 ONNX export published by the sherpa-onnx project.
+  Auto-downloads (~540 MB) into `models/sherpa-onnx-nemo-haas-ja-v1.0-int8`;
+  offline-only, CPU. Also accepted by `sherox.server`. If you tried an earlier
+  `models/haas-ja-int8` (community conversion), delete it.
 - `sherox.align`: word-level forced alignment of an existing transcript to
   audio, writing documented JSON (`schema_version` 1) with per-word
   `start`/`end`/`score`/`status`. Words that cannot be aligned are kept as
@@ -23,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ALIGN_MODEL.md`.
 
 ### Changed
+- Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja
+  export, which uses TDT and `decoder_state_dim`); `uv.lock` updated to 2.0.4.
+- Model archive downloads are now serialized per archive with a lock file
+  (POSIX), so concurrent processes no longer race on the same download and
+  extraction; a process that waited re-checks whether the model already exists.
+  Archives are extracted into a hidden staging directory and published with a
+  single rename, so an interrupted download never leaves a half-extracted model
+  directory that later runs would accept.
 - `download_file` now times out stalled connections (60 s), fails when a
   transfer ends short of the advertised size (the partial file is kept so a
   retry resumes), and accepts `to_stderr=True` to keep stdout clean.
