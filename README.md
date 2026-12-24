@@ -17,7 +17,7 @@ Supported tasks:
 - Wake-word Detection: `sherox.wake`
 - Speech Segmentation: `sherox.segment`
 - Forced Alignment (word timestamps, transcript check): `sherox.align`
-- Classification/regression with exported ONNX bundles (e.g. from Nkululeko): `sherox.predict`
+- Classification/regression from audio or features with exported ONNX bundles (e.g. from Nkululeko): `sherox.predict`
 
 ## Features
 
@@ -53,7 +53,7 @@ uv pip install git+https://github.com/bagustris/audiokit
 uv pip install -e .
 ```
 
-> **Note:** This installs all dependencies and registers the `sherox`, `sherox.asr`, `sherox.sid`, `sherox.segment`, `sherox.align`, `sherox.predict`, `sherox.tts`, `sherox.kws`, `sherox.wake`, `sherox.lid`, `sherox.server`, and `sherox.models` CLI commands.
+> **Note:** This installs all dependencies and registers the `sherox`, `sherox.asr`, `sherox.sid`, `sherox.segment`, `sherox.align`, `sherox.predict`, `sherox.predict_server`, `sherox.tts`, `sherox.kws`, `sherox.wake`, `sherox.lid`, `sherox.server`, and `sherox.models` CLI commands.
 >
 > Japanese TTS uses the `piper-plus` backend rather than `sherpa-onnx`. Install it with:
 > ```bash
@@ -464,26 +464,51 @@ See [ALIGN_MODEL.md](ALIGN_MODEL.md) for the JSON schema, backends, supported la
 
 ### `sherox.predict`
 
-Classification or regression from feature vectors, using a model that was
+Classification or regression from feature vectors or audio, using a model that was
 trained and exported elsewhere as an ONNX bundle (e.g. by Nkululeko). The
 training framework is not needed.
-Requires the optional extra: `pip install 'sherox[predict]'`.
+Requires the optional extra: `pip install 'sherox[predict]'`, or
+`'sherox[predict-audio]'` for audio input with openSMILE (non-commercial license).
 
 ```bash
 sherox.predict --model-dir ./bundle --features features.csv \
                --output predictions.json
+sherox.predict --hf-repo user/model --revision <commit> --audio a.wav b.wav
 ```
 
 ```
---model-dir DIR          ONNX bundle directory (required)
---features PATH          CSV with a header of feature names (required)
+--model-dir DIR          ONNX bundle directory (this or --hf-repo is required)
+--hf-repo USER/NAME      Public Hugging Face model repository with an ONNX bundle
+--revision COMMIT        Full commit hash of the Hugging Face repository
+--features PATH          CSV with a header of feature names (one input is required)
+--audio PATH [PATH ...]  Mono audio files at the training sampling rate
+--segments PATH          CSV with the columns file, start and end
 --output PATH            Write JSON here (default: stdout)
 --device {cpu,cuda}      Inference device; no silent fallback (default: cpu)
 --threads INT            CPU thread count (default: 4)
 ```
 
-Input is precomputed features; audio input is not supported yet.
+Audio input needs a bundle that declares a supported openSMILE feature set.
 See [PREDICT_MODEL.md](PREDICT_MODEL.md) for the bundle format, Python API, JSON output and limitations.
+
+### `sherox.predict_server`
+
+The same over HTTP (`GET /health`, `POST /predict`, `POST /predict/audio`) for one bundle.
+Requires `pip install 'sherox[server,predict-audio]'`.
+
+```bash
+sherox.predict_server --model-dir ./bundle
+curl localhost:8300/predict/audio -F file=@a.wav
+```
+
+```
+--model-dir, --hf-repo, --revision, --device, --threads
+                         As for sherox.predict
+--host HOST              Host address to listen on (default: 0.0.0.0)
+--port PORT              Port to listen on (default: 8300)
+--log-level {debug,info,warning,error}
+                         Uvicorn log level (default: info)
+```
 
 ### `sherox.server`
 
@@ -524,7 +549,10 @@ sherox/
 ├── align.py       # sherox.align — word-level forced alignment CLI
 ├── alignment/     # Alignment backend interface + CTC/onnxruntime backend
 ├── predict.py     # sherox.predict — ONNX bundle classification/regression CLI
+├── predict_server.py  # sherox.predict_server — HTTP API for one ONNX bundle
 ├── bundle.py      # ONNX bundle validation and inference API
+├── audio_features.py  # openSMILE features from audio for ONNX bundles
+├── hub.py         # ONNX bundles from Hugging Face, pinned to a commit
 ├── tts.py         # sherox.tts — Text-to-speech CLI
 ├── wake.py        # sherox.wake — Wake-word detection CLI
 ├── asr_engine.py  # Unified model loading: ASR, VAD, diarization, embeddings
@@ -538,8 +566,11 @@ sherox/
 | `asr.py` | Parses arguments, validates inputs, auto-downloads ASR/VAD/diarization models, dispatches to streaming |
 | `sid.py` | Parses arguments, builds speaker database from reference WAVs, runs mic/WAV identification |
 | `segment.py` | VAD-based segmentation of audio into timestamped speech clips |
-| `predict.py` | Reads feature CSVs, runs an ONNX bundle, writes prediction JSON |
+| `predict.py` | Reads feature CSVs, audio files or segment lists, runs an ONNX bundle, writes prediction JSON |
+| `predict_server.py` | Serves one ONNX bundle over HTTP |
 | `bundle.py` | Validates bundle manifests and graphs; provides the importable `OnnxBundle` |
+| `audio_features.py` | Computes the features a bundle declares from audio, or refuses |
+| `hub.py` | Downloads, verifies and caches ONNX bundles from Hugging Face |
 | `tts.py` | Text-to-speech synthesis and playback |
 | `wake.py` | Wake-word detection from microphone or WAV using custom `livekit-wakeword` ONNX models |
 | `asr_engine.py` | Builds `OnlineRecognizer`, `OfflineRecognizer`, `VoiceActivityDetector`, `OfflineSpeakerDiarization`, and `SpeakerEmbeddingExtractor` |

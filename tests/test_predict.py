@@ -53,7 +53,7 @@ def _sha(path):
 
 
 def write_bundle(path, model, *, task, outputs, prediction, zipmap=False,
-                 dtype="float32", batch=None):
+                 dtype="float32", batch=None, columns=COLUMNS):
     """Export a fitted sklearn pipeline as a bundle and return its directory."""
     from skl2onnx import to_onnx
     from skl2onnx.common.data_types import DoubleTensorType, FloatTensorType
@@ -64,12 +64,12 @@ def write_bundle(path, model, *, task, outputs, prediction, zipmap=False,
     if task == "classification":
         options = {id(model): {"zipmap": zipmap}}
     graph = to_onnx(
-        model, initial_types=[("input", tensor([batch, len(COLUMNS)]))],
+        model, initial_types=[("input", tensor([batch, len(columns)]))],
         options=options, target_opset={"": 17, "ai.onnx.ml": 3},
     )
     (path / "model.onnx").write_bytes(graph.SerializeToString())
     (path / "feature_schema.json").write_text(
-        json.dumps({"columns": COLUMNS, "num_features": len(COLUMNS)})
+        json.dumps({"columns": columns, "num_features": len(columns)})
     )
     manifest = {
         "bundle_version": "2.0",
@@ -82,7 +82,7 @@ def write_bundle(path, model, *, task, outputs, prediction, zipmap=False,
         "features": {"type": ["os"], "scale": "standard"},
         "onnx": {
             "opset": {"": 17, "ai.onnx.ml": 3},
-            "input": {"name": "input", "dtype": dtype, "shape": [batch, len(COLUMNS)]},
+            "input": {"name": "input", "dtype": dtype, "shape": [batch, len(columns)]},
             "outputs": outputs,
         },
         "prediction": prediction,
