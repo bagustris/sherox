@@ -28,6 +28,7 @@ from tests.test_predict import (  # noqa: E402, F401  some are fixtures
 from tests.test_predict_audio import (  # noqa: E402, F401  some are fixtures
     RATE,
     bundle_dir,
+    flac_without_length,
     model,
     smile,
     voice,
@@ -115,6 +116,8 @@ class TestAudio:
         (wav_bytes(np.zeros(8000), 8000), "got 8000 Hz"),
         (wav_bytes(np.zeros((16000, 2))), "expected mono"),
         (wav_bytes(np.zeros(100)), "too short"),
+        (flac_without_length(), "does not state its length"),
+        (wav_bytes(np.full(16000, np.nan), subtype="FLOAT"), "non-finite"),
     ])
     def test_unusable_audio_is_422(self, bundle_dir, data, message):  # noqa: F811
         response = upload(make_client(bundle_dir), data)

@@ -5,6 +5,7 @@ redirects and downloads run without network access.
 """
 import http.server
 import json
+import os
 import sys
 import threading
 from unittest.mock import patch
@@ -193,6 +194,34 @@ class TestFetch:
     def test_license(self, hub, card, expected):
         hub.card = card
         assert fetch_bundle(REPO, COMMIT)[1].license == expected
+
+    def test_cache_that_cannot_be_written(self, hub, tmp_path, monkeypatch):
+        (tmp_path / "file").write_text("")
+        monkeypatch.setenv("SHEROX_CACHE_DIR", str(tmp_path / "file" / "cache"))
+        with pytest.raises(ConfigError, match="Could not use the model cache.*SHEROX_CACHE_DIR"):
+            fetch_bundle(REPO, COMMIT)
+
+    def test_unreadable_cache_is_not_called_damaged(self, hub):
+        fetch_bundle(REPO, COMMIT)
+        with patch("sherox.hub.Path.read_text", side_effect=PermissionError("denied")):
+            with pytest.raises(ConfigError, match="Could not use the model cache"):
+                fetch_bundle(REPO, COMMIT)
+
+    def test_damaged_cache_entry(self, hub):
+        path, _ = fetch_bundle(REPO, COMMIT)
+        (path / ".sherox-source.json").unlink()
+        with pytest.raises(ConfigError, match="Damaged bundle"):
+            fetch_bundle(REPO, COMMIT)
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+    def test_cache_is_readable_for_others(self, hub):
+        old = os.umask(0o022)
+        try:
+            path, _ = fetch_bundle(REPO, COMMIT)
+        finally:
+            os.umask(old)
+        assert path.stat().st_mode & 0o777 == 0o755
+        assert all(p.stat().st_mode & 0o777 == 0o644 for p in path.iterdir())
 
     def test_concurrent_downloads(self, hub):
         from concurrent.futures import ThreadPoolExecutor

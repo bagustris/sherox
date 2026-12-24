@@ -2,7 +2,9 @@
 
 Features are really computed by openSMILE and models really exported and run.
 """
+import io
 import json
+import re
 import subprocess
 import sys
 from unittest.mock import patch
@@ -42,6 +44,16 @@ def voice(pitch, seconds=1.0, seed=0, rate=RATE):
     tone = sum(np.sin(2 * np.pi * pitch * k * t) / k for k in range(1, 8))
     noise = np.random.default_rng(seed).normal(size=t.size)
     return (0.1 * tone + 0.01 * noise).astype(np.float32)
+
+
+def flac_without_length():
+    """A FLAC file as an encoder writes it to a pipe: total samples = 0 (unknown)."""
+    buf = io.BytesIO()
+    sf.write(buf, voice(150), RATE, format="FLAC")
+    data = bytearray(buf.getvalue())
+    data[21] &= 0xF0        # the 36-bit field ends the STREAMINFO numbers
+    data[22:26] = bytes(4)
+    return bytes(data)
 
 
 @pytest.fixture(scope="module")
@@ -245,6 +257,28 @@ class TestReadSegment:
         with pytest.raises(AudioError, match="Could not read audio"):
             read_segment(tmp_path / "text.wav", 1000)
 
+    @pytest.mark.parametrize("value", [np.nan, np.inf])
+    def test_non_finite_samples(self, tmp_path, value):
+        samples = np.zeros(1000, dtype=np.float32)
+        samples[500] = value
+        path = tmp_path / "bad.wav"
+        sf.write(path, samples, 1000, subtype="FLOAT")
+        with pytest.raises(AudioError, match="non-finite samples"):
+            read_segment(path, 1000)
+        assert len(read_segment(path, 1000, 0.0, 0.5)) == 500
+
+    @pytest.mark.parametrize("end", [None, 0.5])
+    def test_flac_without_length(self, tmp_path, end):
+        path = tmp_path / "pipe.flac"
+        path.write_bytes(flac_without_length())
+        with pytest.raises(AudioError, match="does not state its length"):
+            read_segment(path, RATE, 0.0, end)
+
+    def test_headerless_file(self, tmp_path):
+        (tmp_path / "x.raw").write_bytes(bytes(2000))
+        with pytest.raises(AudioError, match="Could not read audio .*x.raw"):
+            read_segment(tmp_path / "x.raw", 1000)
+
     def test_same_samples_as_nkululeko(self, tmp_path):
         """Nkululeko reads segments with audinterface."""
         import pandas as pd
@@ -281,6 +315,24 @@ class TestSegmentFile:
         segments, ids = read_segments(str(path))
         assert segments == [Segment("a.wav", 1.0, 2.5), Segment("b.wav", 0.0, None)]
         assert ids[0] == {"file": "a.wav", "end": "2.5", "start": "1"}
+
+    def test_spaces_in_the_header(self, tmp_path):
+        path = tmp_path / "s.csv"
+        path.write_text("file, start, end\na.wav, 1, 2.5\n")
+        assert read_segments(str(path))[0] == [Segment("a.wav", 1.0, 2.5)]
+
+    @pytest.mark.parametrize("header, warning", [
+        ("file,start,stop", "Ignoring 1 columns.*stop. Segments end at the end of the file."),
+        ("file,Start,End", "Start, End. Segments start at the beginning and end at the end"),
+        ("file,start,end", ""),
+        ("speaker,file,start,end", "Ignoring 1 columns.*speaker.$"),
+    ])
+    def test_ignored_columns_are_reported(self, tmp_path, capsys, header, warning):
+        path = tmp_path / "s.csv"
+        path.write_text(header + "\n" + ",".join(["0"] * header.count(",")) + ",1\n")
+        read_segments(str(path))
+        err = " ".join(capsys.readouterr().err.split())
+        assert re.search(warning, err) if warning else err == ""
 
     def test_file_list_with_blank_line(self, tmp_path):
         path = tmp_path / "s.csv"

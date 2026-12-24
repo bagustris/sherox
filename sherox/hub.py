@@ -9,8 +9,8 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
-import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -87,13 +87,18 @@ def fetch_bundle(repo: str, revision: str) -> tuple[Path, HubSource]:
             f"currently: --revision {commit}"
         )
     target = model_cache.cache_root() / _CACHE_NAME / repo.replace("/", "--") / revision
-    if not target.is_dir():
-        _download(repo, revision, target)
     try:
+        if not target.is_dir():
+            _download(repo, revision, target)
         source = HubSource(**json.loads((target / _SOURCE_FILE).read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError) as exc:
+    except (FileNotFoundError, ValueError, TypeError) as exc:
         raise ConfigError(
             f"Damaged bundle in the cache, delete {target} to download it again: {exc}"
+        ) from exc
+    except OSError as exc:
+        raise ConfigError(
+            f"Could not use the model cache {model_cache.cache_root()}: {exc}. "
+            "Set SHEROX_CACHE_DIR to use another directory."
         ) from exc
     return target, source
 
@@ -107,8 +112,9 @@ def _download(repo: str, revision: str, target: Path) -> None:
         s.get("rfilename") for s in info.get("siblings") or [] if isinstance(s, dict)
     }:
         raise ModelNotFoundError(f"'{repo}' is not a bundle (no manifest.json at the top level)")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix=f".{revision}.", suffix=".part", dir=target.parent))
+    # Not mkdtemp: its private permissions would lock others out of a shared cache.
+    tmp = target.with_name(f".{revision}.{secrets.token_hex(8)}.part")
+    tmp.mkdir(parents=True)
 
     def get(name: str) -> None:
         (tmp / name).parent.mkdir(parents=True, exist_ok=True)

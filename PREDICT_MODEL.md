@@ -71,10 +71,12 @@ The audio must be mono and have exactly the declared sampling rate. Nothing is
 resampled or mixed down; the error message shows an `ffmpeg` command that does it.
 (Nkululeko itself does not check either: it computes features at whatever rate a
 file has, and uses the first channel.) All formats that `soundfile` can read work.
-Audio too short for a single openSMILE frame (about 60 ms) is an error.
+Audio too short for a single openSMILE frame (about 60 ms), audio with NaN or
+infinite samples, and files that do not state their length (FLAC written to a pipe)
+are errors.
 
 `--segments` takes a CSV with the column `file` and optionally `start` and `end`,
-and predicts once per row. Other columns are ignored.
+and predicts once per row. Other columns are ignored with a warning.
 
 - Times are seconds (`1.25`) or pandas times as in Nkululeko's segmented CSV files
   (`0 days 00:00:01.250000`). An empty `start` is the beginning of the file, an

@@ -26,6 +26,7 @@ from .bundle import BundleSpec, load_audio_spec
 # Releases that were checked to compute identical features.
 _EQUIVALENT_OPENSMILE = {"2.4.2", "2.5.0", "2.5.1", "2.6.0"}
 _END_TOLERANCE = 0.01       # seconds; segment lists often have rounded times
+_UNKNOWN_FRAMES = 2**63 - 1     # libsndfile's length of e.g. a FLAC written to a pipe
 
 
 def _require_opensmile():
@@ -68,6 +69,11 @@ def read_segment(
                     f"{f.samplerate} Hz. Resample it first: "
                     f"ffmpeg -i <in> -ar {sampling_rate} <out>.wav"
                 )
+            if f.frames == _UNKNOWN_FRAMES:
+                raise AudioError(
+                    f"{name}: the file does not state its length. Convert it first: "
+                    "ffmpeg -i <in> <out>.wav"
+                )
             duration = f.frames / sampling_rate
             stop = duration if end is None else end
             if not 0 <= start < stop or stop > duration + _END_TOLERANCE:
@@ -77,9 +83,15 @@ def read_segment(
                 )
             f.seek(min(round(start * sampling_rate), f.frames))
             frames = -1 if end is None else round((end - start) * sampling_rate)
-            return f.read(frames, dtype="float32")
-    except (OSError, RuntimeError) as exc:      # soundfile errors are RuntimeErrors
+            signal = f.read(frames, dtype="float32")
+    # soundfile errors are RuntimeErrors, a .raw file is a TypeError, and a wrong
+    # length in the header a ValueError or MemoryError.
+    except (OSError, RuntimeError, TypeError, ValueError, MemoryError) as exc:
         raise AudioError(f"Could not read audio '{name}': {exc}") from exc
+    # openSMILE would convert these to arbitrary 16-bit samples.
+    if not np.isfinite(signal).all():
+        raise AudioError(f"{name}: the audio contains non-finite samples")
+    return signal
 
 
 class AudioFeatureExtractor:
