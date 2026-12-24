@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into words, and kanji, katakana, numbers and dates are converted to their
   reading; `--pretokenized` keeps existing spaces. Install with the new optional extra
   `sherox[align-ja]`.
+- `sherox.predict` and `sherox.bundle.OnnxBundle`: classification and regression
+  from named feature vectors with a portable ONNX bundle exported by another
+  tool, such as Nkululeko (#20). The bundle's manifest, checksums, graph inputs
+  and outputs, and feature names are validated; missing features, non-finite
+  values, unsupported preprocessing and pickle bundles are errors. Install with
+  the new optional extra `sherox[predict]`. The bundle contract is documented in
+  `PREDICT_MODEL.md`. Audio input is not supported yet.
 
 ### Changed
 - Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja

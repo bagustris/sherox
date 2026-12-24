@@ -1,4 +1,7 @@
 """Shared utilities for the sherox package."""
+import os
+import secrets
+import stat
 import sys
 import urllib.request
 from pathlib import Path
@@ -8,7 +11,7 @@ from audiokit import safe_tar_members  # noqa: F401  re-exported; shared impl
 from rich.console import Console
 from rich.markup import escape
 
-from . import SherpaError
+from . import ConfigError, SherpaError
 
 _console = Console()
 _err_console = Console(stderr=True)
@@ -116,6 +119,54 @@ def download_file(url: str, dest: Path | str, *, to_stderr: bool = False) -> Non
             f"for {url}. Re-run to resume."
         )
     print(file=out)
+
+
+def write_text_atomic(out: Path, text: str) -> Path:
+    """Write ``text`` to ``out`` as UTF-8, atomically.
+
+    Writes to a temp file next to the target and renames it into place, so a
+    failure never truncates an existing file or leaves partial output.  An
+    existing file keeps its permissions, a symlink keeps pointing to its (now
+    updated) target, and devices and pipes such as ``/dev/stdout`` are written
+    directly.  Failures surface as a ``ConfigError`` naming the path.
+    """
+    tmp = None
+    try:
+        data = text.encode("utf-8")
+        target = Path(os.path.realpath(out))
+        if out.exists() and not target.is_file():
+            with out.open("wb") as f:
+                f.write(data)
+            return out
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+        with tmp.open("xb") as f:      # a new file gets the permissions of the umask
+            if target.exists():
+                os.chmod(tmp, stat.S_IMODE(target.stat().st_mode))
+            f.write(data)
+        os.replace(tmp, target)
+        tmp = None
+    except (OSError, UnicodeError) as exc:
+        raise ConfigError(f"Could not write output '{out}': {exc}") from exc
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return out
+
+
+def write_stdout(text: str) -> None:
+    """Write ``text`` to stdout as UTF-8, whatever the locale's encoding is."""
+    try:
+        data = text.encode("utf-8")
+    except UnicodeError as exc:
+        raise ConfigError(f"Could not write output: {exc}") from exc
+    sys.stdout.flush()
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:                 # replaced by a text-only stream
+        sys.stdout.write(text)
+    else:
+        buffer.write(data)
+    sys.stdout.flush()
 
 
 def run_cli(impl: Callable[[], None]) -> None:
