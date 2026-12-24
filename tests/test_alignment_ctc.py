@@ -366,7 +366,7 @@ class TestEarlyFailures:
                 patch.object(ctc, "resolve_model_dir") as resolve, \
                 patch.object(ctc, "_download_file") as dl:
             with pytest.raises(ConfigError, match="not supported"):
-                CtcOnnxBackend(language="ja")
+                CtcOnnxBackend(language="fr")
         resolve.assert_not_called()
         dl.assert_not_called()
 
@@ -381,8 +381,12 @@ class TestLanguageNormalization:
     def test_english_variants(self, code):
         assert ctc.normalize_language(code) == "en"
 
+    @pytest.mark.parametrize("code", ["ja", "JA", "ja_JP", "jpn", "Japanese"])
+    def test_japanese_variants(self, code):
+        assert ctc.normalize_language(code) == "ja"
+
     def test_other_language_unchanged(self):
-        assert ctc.normalize_language("ja_JP") == "ja-jp"
+        assert ctc.normalize_language("pt_BR") == "pt-br"
 
 
 class TestFrameTiming:

@@ -10,6 +10,9 @@ Usage:
     # Print JSON to stdout instead of a file:
     sherox.align --wav audio.wav --transcript transcript.txt
 
+    # Japanese: words are segmented and read with fugashi (pip install 'sherox[align-ja]'):
+    sherox.align --wav audio.wav --transcript t.txt --language ja
+
     # Use your own CTC ONNX model (any language) instead of the default:
     sherox.align --wav audio.wav --transcript t.txt --language fr \\
                  --model-dir models/my-ctc-model
@@ -31,6 +34,7 @@ from rich.console import Console
 
 from . import AlignmentError, AudioError, ConfigError, SherpaError
 from .alignment import AlignmentResult, available_backends, get_backend, split_words
+from .alignment import japanese
 from .audio import read_wav
 from .utils import run_cli as _run_cli
 
@@ -63,7 +67,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--language", default="en", metavar="CODE",
-        help="Transcript language code (default model supports: en)",
+        help="Transcript language code (default models: en, ja)",
+    )
+    parser.add_argument(
+        "--pretokenized", action="store_true",
+        help="Japanese only: words in the transcript are already separated by "
+             "whitespace, do not segment it",
     )
     parser.add_argument(
         "--output", default="", metavar="PATH",
@@ -118,7 +127,10 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
         _error(f"--threads must be > 0, got {args.threads}")
     transcript = load_transcript(args.transcript)
     audio = load_audio(args.wav)
-    words = split_words(transcript)
+    if japanese.is_japanese(args.language) and not args.pretokenized:
+        words = japanese.segment(transcript)
+    else:
+        words = split_words(transcript)
 
     backend = get_backend(
         args.backend,

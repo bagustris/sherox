@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 source .venv/bin/activate
 uv pip install -e '.[dev]'        # pytest, pytest-cov, fastapi, httpx, editdistance
-                                  # other extras: server, tts-ja, align, wake, denoise, benchmark
+                                  # other extras: server, tts-ja, align, align-ja, wake, denoise, benchmark
 
 pytest                            # whole suite (CPU-only, no models/hardware needed)
 pytest tests/test_asr.py          # one file
@@ -33,7 +33,7 @@ sherox is a collection of independent CLIs (one module + one `[project.scripts]`
 
 **Servers**: `server.py` is a single eagerly-loaded model with WebSocket streaming and a browser demo (`sherox/static/`). `asr_server.py` and `tts_server.py` are separate FastAPI apps that lazily build and cache one recognizer/TTS backend per language (`/transcribe`, `/synthesize`, `/health`). FastAPI is optional (`[server]` extra).
 
-**Forced alignment** (`align.py` + `alignment/`): CLI and JSON schema depend only on `alignment/base.py` (`AlignerBackend`, `WordAlignment`, `AlignmentResult`). New backends subclass `AlignerBackend` and are registered in `_BACKENDS` as `"name": "module:Class"`, imported lazily. The `ctc` backend uses `onnxruntime` (extra `[align]`) + NumPy Viterbi, no PyTorch. Its default model is stored directly in the shared cache dir (not `models/`), downloaded atomically via a temp dir. Unalignable words are kept with `status: "unaligned"` and null timestamps. See `ALIGN_MODEL.md`.
+**Forced alignment** (`align.py` + `alignment/`): CLI and JSON schema depend only on `alignment/base.py` (`AlignerBackend`, `WordAlignment`, `AlignmentResult`). New backends subclass `AlignerBackend` and are registered in `_BACKENDS` as `"name": "module:Class"`, imported lazily. The `ctc` backend uses `onnxruntime` (extra `[align]`) + NumPy Viterbi, no PyTorch. Default models are per language (`DEFAULT_MODELS`: en, ja); Japanese words are segmented and converted to hiragana in `alignment/japanese.py` (extra `[align-ja]`). They are stored directly in the shared cache dir (not `models/`), downloaded atomically via a temp dir. Unalignable words are kept with `status: "unaligned"` and null timestamps. See `ALIGN_MODEL.md`.
 
 **TTS**: English/Indonesian go through sherpa-onnx; Japanese uses the separate `piper-plus` backend (`[tts-ja]` extra).
 
