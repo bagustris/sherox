@@ -2,10 +2,14 @@
 
 from .base import (
     SCHEMA_VERSION,
+    UNIT_TYPES,
     AlignerBackend,
     AlignmentResult,
     DetailedAlignment,
+    UnitAlignment,
+    UnitTier,
     WordAlignment,
+    WordUnits,
     available_backends,
     backend_class,
     get_backend,
@@ -14,10 +18,14 @@ from .base import (
 
 __all__ = [
     "SCHEMA_VERSION",
+    "UNIT_TYPES",
     "AlignerBackend",
     "AlignmentResult",
     "DetailedAlignment",
+    "UnitAlignment",
+    "UnitTier",
     "WordAlignment",
+    "WordUnits",
     "available_backends",
     "backend_class",
     "get_backend",

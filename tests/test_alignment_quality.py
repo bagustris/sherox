@@ -284,7 +284,7 @@ class TestCli:
 
     def test_off_by_default(self, run):
         code, data, err = run("THE CAT", "the dog")
-        assert code == 0 and "diagnostics" not in data
+        assert code == 0 and "diagnostics" not in data and "units" not in data
         assert "[warn]" not in err
 
     def test_warn(self, run):
@@ -318,6 +318,8 @@ def test_backend_that_only_aligns_rejects_the_check():
     assert be.align_detailed(audio, 16000, ["hi"], "en").words[0].word == "hi"
     with pytest.raises(ConfigError, match="quality check"):
         be.align_detailed(audio, 16000, ["hi"], "en", diagnostics=True)
+    with pytest.raises(ConfigError, match="token units"):
+        be.align_detailed(audio, 16000, ["hi"], "en", units="token")
 
 
 class TestBenchmark:

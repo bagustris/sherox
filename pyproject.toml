@@ -63,6 +63,11 @@ align-ja = [
     "fugashi>=1.3",
     "unidic-lite>=1.0.8",
 ]
+align-phone = [
+    "pocketsphinx>=5.0.4; python_version != '3.12'",
+    # 5.1 has no wheel for Python 3.12
+    "pocketsphinx>=5.0.4,<5.1; python_version == '3.12'",
+]
 predict = [
     "onnxruntime>=1.17",
 ]

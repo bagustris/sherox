@@ -7,8 +7,8 @@ this module, so engines can be added or replaced without touching either.
 To add a backend, subclass :class:`AlignerBackend`, implement ``align`` and
 register ``"<name>": "<module>:<Class>"`` in :data:`_BACKENDS`.  Backend
 modules are imported lazily, so heavyweight dependencies stay optional.
-Quality diagnostics are optional: a backend that has them also sets
-``has_diagnostics`` and overrides ``align_detailed``.
+Sub-word units and quality diagnostics are optional: a backend that has them
+also sets ``unit_types`` / ``has_diagnostics`` and overrides ``align_detailed``.
 """
 from __future__ import annotations
 
@@ -28,6 +28,11 @@ SCHEMA_VERSION = 1
 
 STATUS_ALIGNED = "aligned"
 STATUS_UNALIGNED = "unaligned"
+
+#: Sub-word units, see ``ALIGN_MODEL.md``: what the acoustic model emits
+#: (letters or kana), Japanese morae, or phones.
+UNIT_TYPES = ("token", "mora", "phone")
+UNITS_VERSION = 1
 
 
 @dataclass
@@ -52,10 +57,87 @@ class WordAlignment:
 
 
 @dataclass
+class UnitAlignment:
+    """Alignment of one unit inside a word.
+
+    ``offset`` is the position in the original word of the character the unit
+    was written with, or ``None`` if the unit comes from a reading or a
+    dictionary.  A unit that the engine cannot place has
+    ``status == "unaligned"`` and ``None`` times.
+    """
+
+    unit: str
+    offset: Optional[int] = None
+    start: Optional[float] = None
+    end: Optional[float] = None
+    score: Optional[float] = None
+    status: str = STATUS_ALIGNED
+
+
+@dataclass
+class WordUnits:
+    """The units of the transcript word ``index``.
+
+    ``spoken`` is the text or pronunciation that was aligned.  ``source`` tells
+    where it comes from: ``"spelling"``, ``"dictionary"`` (a prediction, which can
+    be wrong) or ``None`` if the word has no spoken form.  ``ambiguous`` is true
+    when the dictionary knows other readings of the word.
+    """
+
+    index: int
+    word: str
+    spoken: str
+    source: Optional[str]
+    ambiguous: bool
+    units: list[UnitAlignment] = field(default_factory=list)
+
+    @property
+    def coverage(self) -> float:
+        """Share of the word's units that are aligned."""
+        if not self.units:
+            return 0.0
+        return sum(u.status == STATUS_ALIGNED for u in self.units) / len(self.units)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        units = d.pop("units")
+        return {**d, "coverage": round(self.coverage, 4), "units": units}
+
+
+@dataclass
+class UnitTier:
+    """Units of every word, in transcript order.
+
+    ``notation`` names the symbols (``"grapheme"``, ``"kana"``, ``"arpabet"``).
+    ``timing`` tells what the times mean: ``"emission"`` is where a CTC model
+    emits the symbol (a spike, not the extent of a sound), ``"segment"`` is an
+    estimate of where the sound starts and ends.
+    """
+
+    type: str
+    notation: str
+    timing: str
+    words: list[WordUnits] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        units = [u for w in self.words for u in w.units]
+        return {
+            "version": UNITS_VERSION,
+            "type": self.type,
+            "notation": self.notation,
+            "timing": self.timing,
+            "num_units": len(units),
+            "num_unaligned": sum(u.status != STATUS_ALIGNED for u in units),
+            "words": [w.to_dict() for w in self.words],
+        }
+
+
+@dataclass
 class DetailedAlignment:
     """Result of :meth:`AlignerBackend.align_detailed`."""
 
     words: list[WordAlignment]
+    units: Optional[UnitTier] = None
     diagnostics: Optional["Diagnostics"] = None
 
 
@@ -71,6 +153,7 @@ class AlignmentResult:
     sample_rate: int
     transcript: str
     words: list[WordAlignment] = field(default_factory=list)
+    units: Optional[UnitTier] = None
     diagnostics: Optional["Diagnostics"] = None
 
     @property
@@ -95,6 +178,8 @@ class AlignmentResult:
             "words": [w.to_dict() for w in self.words],
         }
         # Present only when asked for, so the default output never changes.
+        if self.units is not None:
+            out["units"] = self.units.to_dict()
         if self.diagnostics is not None:
             out["diagnostics"] = self.diagnostics.to_dict()
         return out
@@ -112,6 +197,8 @@ class AlignerBackend(ABC):
     name: str = ""
     #: Identifier of the underlying model, recorded in the output.
     model_name: str = ""
+    #: The :data:`UNIT_TYPES` that ``align_detailed`` can return.
+    unit_types: tuple[str, ...] = ()
     #: Whether ``align_detailed`` can return quality diagnostics.
     has_diagnostics: bool = False
 
@@ -145,24 +232,31 @@ class AlignerBackend(ABC):
         sample_rate: int,
         words: list[str],
         language: str,
+        units: Optional[str] = None,
         diagnostics: bool = False,
     ) -> DetailedAlignment:
-        """Like :meth:`align`, optionally with quality diagnostics.
+        """Like :meth:`align`, optionally with sub-word units and diagnostics.
 
         Raises :class:`sherox.ConfigError` for what the backend cannot provide.
         """
-        self.check_support(diagnostics)
+        self.check_support(units, diagnostics)
         return DetailedAlignment(words=self.align(audio, sample_rate, words, language))
 
     @classmethod
-    def check_support(cls, diagnostics: bool) -> None:
-        """Raise :class:`sherox.ConfigError` unless the backend has this output."""
+    def check_support(cls, units: Optional[str], diagnostics: bool) -> None:
+        """Raise :class:`sherox.ConfigError` unless the backend has these outputs."""
+        if units and units not in cls.unit_types:
+            raise ConfigError(
+                f"Alignment backend '{cls.name}' cannot return {units} units "
+                f"(available: {', '.join(cls.unit_types) or 'none'})."
+            )
         if diagnostics and not cls.has_diagnostics:
             raise ConfigError(f"Alignment backend '{cls.name}' has no quality check.")
 
 
 _BACKENDS: dict[str, str] = {
     "ctc": "sherox.alignment.ctc:CtcOnnxBackend",
+    "pocketsphinx": "sherox.alignment.sphinx:PocketSphinxBackend",
 }
 
 

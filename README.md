@@ -16,7 +16,7 @@ Supported tasks:
 - Keyword Spotting (KWS): `sherox.kws`
 - Wake-word Detection: `sherox.wake`
 - Speech Segmentation: `sherox.segment`
-- Forced Alignment (word timestamps, transcript check): `sherox.align`
+- Forced Alignment (word, mora and phone timestamps, transcript check): `sherox.align`
 - Classification/regression with exported ONNX bundles (e.g. from Nkululeko): `sherox.predict`
 
 ## Features
@@ -437,6 +437,7 @@ Model paths must point to `.onnx` files. Relative names are also searched under 
 Word-level forced alignment of an existing transcript to audio (no ASR).
 Requires the optional extra: `pip install 'sherox[align]'` (English) or
 `pip install 'sherox[align-ja]'` (adds Japanese: `--language ja`).
+English phones need `pip install 'sherox[align-phone]'`.
 
 ```bash
 sherox.align --wav audio.wav --transcript transcript.txt \
@@ -449,7 +450,11 @@ sherox.align --wav audio.wav --transcript transcript.txt \
 --language CODE          Transcript language (default: en; default models: en, ja)
 --pretokenized           Japanese: transcript words are already space-separated
 --output PATH            Write JSON here (default: stdout)
---backend {ctc}          Alignment backend (default: ctc)
+--backend {ctc,pocketsphinx}
+                         Alignment backend (default: ctc; pocketsphinx: English phones)
+--units {token,mora,phone}
+                         Also output the units inside each word: letters/kana or
+                         Japanese morae (ctc), English phones (pocketsphinx)
 --quality-check [{warn,fail}]
                          Check that the transcript matches the audio; warn (default)
                          or exit with an error

@@ -1219,6 +1219,80 @@ wheels = [
 ]
 
 [[package]]
+name = "pocketsphinx"
+version = "5.0.4"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version == '3.12.*' and platform_machine != 's390x' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and platform_machine == 's390x' and sys_platform == 'win32'",
+    "python_full_version == '3.12.*' and platform_machine != 's390x' and sys_platform == 'emscripten'",
+    "python_full_version == '3.12.*' and platform_machine == 's390x' and sys_platform == 'emscripten'",
+    "python_full_version == '3.12.*' and platform_machine != 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.12.*' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+]
+dependencies = [
+    { name = "sounddevice" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ce/89/23e37c19bf30f0570088b7c4b548a666ca94331a6aa5a59b34402becc2d5/pocketsphinx-5.0.4.tar.gz", hash = "sha256:17d2971e998490def9554b6ba41886708422af5b4ae888723b1b077aab0fe8d4", size = 34135858, upload-time = "2025-01-10T17:02:09.116Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ac/b7/beee8251f79675d4c93eed260c3fe9d99ff825699219df8098bdded49633/pocketsphinx-5.0.4-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:282cb925422b11dcc0c66e04ae3bb1f0a0af9518ef37db279a4b9a27826ae9bd", size = 29550724, upload-time = "2025-01-10T16:54:08.341Z" },
+    { url = "https://files.pythonhosted.org/packages/be/63/e91c6c77a6af3049fd168e42cae868bad71e2248a8f7a3cfedfe50d95f6c/pocketsphinx-5.0.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a3541ad8b6ce00230bd96fe520d48c3a252e031531bc8337dfccf7553cbca998", size = 29183301, upload-time = "2025-01-10T16:54:34.609Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/67/5abdd029319be1977b1740b9d9a010ecbc81d3f7a1a21587e8705069014f/pocketsphinx-5.0.4-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:e6cb6962b4715c3b0340d7c4b1d7043a00d0f95a7cffe2eb0a21a59d8ac791d1", size = 29197637, upload-time = "2025-01-10T16:55:03.042Z" },
+    { url = "https://files.pythonhosted.org/packages/06/ac/36366079b189090cbd683040ab652ab6a3b78011983c20f0ed57e34191ce/pocketsphinx-5.0.4-cp311-cp311-win_amd64.whl", hash = "sha256:8a80ee83afd5c837ed14b5dcf7dce12cc87fcf1431fabe82ab51d8ee0aeebbc4", size = 29061003, upload-time = "2025-01-10T16:55:25.841Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/65/c162a577ffae63e06f15b286abeb277cada5cadb77a7110be24ceab83004/pocketsphinx-5.0.4-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:833d0ba73affdec98883e0828dbacb69ab4932f4e739062076ed679e54878f21", size = 29559139, upload-time = "2025-01-10T16:55:49.182Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/49/d1e2e6617299ea16c369fdb116263e5a42bdb78813f1ee842c219064f1f8/pocketsphinx-5.0.4-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:efd1ab4a14560764b4d635f4995994e6d94d6fa70a00f5e38d08418a90ea8547", size = 29172164, upload-time = "2025-01-10T16:56:11.871Z" },
+    { url = "https://files.pythonhosted.org/packages/be/d5/9732146444f9c4627603d3d1259197a3d06c7cb160e55cb50d49d2379d48/pocketsphinx-5.0.4-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:d422e0f1bf6c1fb1b5405e2df73046ea8764375282f28d7b0e739a8177546c2e", size = 29190811, upload-time = "2025-01-10T16:56:34.648Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/23/0bec37be81cf871c6845d72393ff2818e47863cfa20ec15c11e088abb32e/pocketsphinx-5.0.4-cp312-cp312-win_amd64.whl", hash = "sha256:fd4f9bf9e3643ab00dd7978b64f34876189f4720231636b5185e8e8589c49e16", size = 29061044, upload-time = "2025-01-10T16:56:57.538Z" },
+    { url = "https://files.pythonhosted.org/packages/29/38/21c7a14308424a4ab443615f532ac0bd4d7d217bd94a9dd9a790d3e95131/pocketsphinx-5.0.4-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:f929ff0dbf550c6e9f08021b481a01c323e79ebd00730f3018fa431ff7e6aded", size = 29556214, upload-time = "2025-01-10T16:57:21.941Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/86/9ace06ce85fae8d4e8627723eb3a6a8785129a5b5801a76aaf55e4f1a0f1/pocketsphinx-5.0.4-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:51d220084d0f465608894ef885c0d03936d56998c858abc0f96bf81f0cc924b1", size = 29171541, upload-time = "2025-01-10T16:57:44.429Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/5a/e35ca2b438e4a9be4f4e70d0fafda3ae685171a30c95ecebc93cf774a80d/pocketsphinx-5.0.4-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:a423114051c1be9417238282f2aef98f803345dd0c10ad3be1156869e433bc66", size = 29189825, upload-time = "2025-01-10T16:58:09.719Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/0e/101c9bacba8b6650c75d0699c28b7ab7777c8678e5566776e095d9df19e9/pocketsphinx-5.0.4-cp313-cp313-win_amd64.whl", hash = "sha256:c04bc224c9bf812d46b2ffbb576cde0353fc4e765fb59f98756668935647a505", size = 29060626, upload-time = "2025-01-10T16:58:32.441Z" },
+]
+
+[[package]]
+name = "pocketsphinx"
+version = "5.1.1"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.14' and platform_machine != 's390x' and sys_platform == 'win32'",
+    "python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform == 'win32'",
+    "python_full_version >= '3.14' and platform_machine != 's390x' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.14' and platform_machine != 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.13.*' and platform_machine != 's390x' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and platform_machine == 's390x' and sys_platform == 'win32'",
+    "python_full_version == '3.13.*' and platform_machine != 's390x' and sys_platform == 'emscripten'",
+    "python_full_version == '3.13.*' and platform_machine == 's390x' and sys_platform == 'emscripten'",
+    "python_full_version == '3.13.*' and platform_machine != 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.13.*' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.12' and platform_machine != 's390x' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and platform_machine == 's390x' and sys_platform == 'win32'",
+    "python_full_version < '3.12' and platform_machine != 's390x' and sys_platform == 'emscripten'",
+    "python_full_version < '3.12' and platform_machine == 's390x' and sys_platform == 'emscripten'",
+    "python_full_version < '3.12' and platform_machine != 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.12' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+]
+dependencies = [
+    { name = "sounddevice" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/61/e7/13e0e787ff467218de880310d79cba14424f13b87171ac44af0bde1e428c/pocketsphinx-5.1.1.tar.gz", hash = "sha256:675778b309a22dfc9b7d37f7621976bba491d2a5f8c59696bd77fd6d07271355", size = 34158862, upload-time = "2026-06-06T17:33:13.04Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2a/cf/1493946809382b0d60319fe338efb5141173ec58eb9ab5ca8c211d7cae4f/pocketsphinx-5.1.1-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:8cd1ae6f236c2d1941643d87b9136317f628878892fbcb873ab2795f715144d3", size = 29499393, upload-time = "2026-06-06T17:32:09.571Z" },
+    { url = "https://files.pythonhosted.org/packages/95/56/e0da7c96e3af9b0fbca3db46a9a6c5389642ec17ff4a7fb1cde592db023b/pocketsphinx-5.1.1-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4742dc42c010caf5a2558cac910b0856d85c94e9bb0357ed4ff32f1f0d0837f9", size = 29144458, upload-time = "2026-06-06T17:32:14.126Z" },
+    { url = "https://files.pythonhosted.org/packages/74/34/d9db696560de8ea7347f630630b9f9e988093dc52ff02ea6bf1b6d41f21c/pocketsphinx-5.1.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bb8fd0fc7fb08dd8f85da21f5121f34ebf4186a5bee91ce85e2d358e69a448bf", size = 29167744, upload-time = "2026-06-06T17:32:18.784Z" },
+    { url = "https://files.pythonhosted.org/packages/49/94/8d3beb892983cc44098a93ffd54241047902c347accb991669029497943f/pocketsphinx-5.1.1-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:b29b014241edce4437a55b8743a3156deb0d383c919e923eac099e2fb16f8c14", size = 29151201, upload-time = "2026-06-06T17:32:24.036Z" },
+    { url = "https://files.pythonhosted.org/packages/93/21/5b75e1487b98de1442ffbcb2df704beedf22905011d40c3cc1d99ebb76f0/pocketsphinx-5.1.1-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:00fc4a43cbb2d2620557603c9d1d6a1d54998b13e1406d449a5d674a5309893c", size = 29170373, upload-time = "2026-06-06T17:32:29.3Z" },
+    { url = "https://files.pythonhosted.org/packages/70/f3/a44c87be7e434866bf575c343fddc8f2b61065f831c747dd6af3d3702f21/pocketsphinx-5.1.1-cp311-cp311-win_amd64.whl", hash = "sha256:08e4d5cc7377932dae2e55191b34f9939d73bf2401046ca2bd03be6daf21ac3b", size = 29052812, upload-time = "2026-06-06T17:32:34.249Z" },
+    { url = "https://files.pythonhosted.org/packages/06/e1/c2820011a5a1c8931f50d9add2af4591a0f531b2d810bc0fe1bf048079ef/pocketsphinx-5.1.1-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:8de78671858278dbe97bf9578ea25a70ac2162d49a3218155c874058ba4554fc", size = 29501688, upload-time = "2026-06-06T17:32:39.47Z" },
+    { url = "https://files.pythonhosted.org/packages/20/9f/74d921c7338dbd7cd40609b0a1b5e7a5e5a2acd23aaa2f6004fb729639cc/pocketsphinx-5.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c6741bebbec5a10d08971bd2fdc0a6c1f876ad20a27f73c598e81654612794d6", size = 29130736, upload-time = "2026-06-06T17:32:44.849Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/32/630fb5b204d354fbf408218e8c9019354d33c70d0b647eb52f8d4d0ab86e/pocketsphinx-5.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:38ff34e47b35f0caa1b58939806c4ab86c234a13536299c8c929a3cb45761941", size = 29163925, upload-time = "2026-06-06T17:32:49.841Z" },
+    { url = "https://files.pythonhosted.org/packages/17/cc/082f70632d6474052cace9c4cc4b0ce8666eb4b52553187b05d15c0e65d6/pocketsphinx-5.1.1-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:9328118d15c150b88885d79765e663f3c42a3601bb8c15e9ff42f44428b10d61", size = 29138503, upload-time = "2026-06-06T17:32:54.276Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/f5/b29391d051323e95f3408b2400f459f6e86e5b8449bfd38f80eb18bb3e63/pocketsphinx-5.1.1-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:0ffe854397b11546a9f629472367c8b668583a5ebfefbc129a80875e0ec70bee", size = 29166295, upload-time = "2026-06-06T17:33:00.642Z" },
+    { url = "https://files.pythonhosted.org/packages/43/d3/2ba1b70b1995f298bdc2430e78d40bb989fe390f685153c59513692e67bd/pocketsphinx-5.1.1-cp313-cp313-win_amd64.whl", hash = "sha256:2ba7e6789a67119f581b85d156e523cd1876af5d30ebacbf7ed3cd85f61ec382", size = 29038645, upload-time = "2026-06-06T17:33:07.553Z" },
+]
+
+[[package]]
 name = "protobuf"
 version = "7.34.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1660,11 +1734,11 @@ resolution-markers = [
     "python_full_version < '3.12' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 dependencies = [
-    { name = "joblib", marker = "python_full_version < '3.12'" },
-    { name = "narwhals", marker = "python_full_version < '3.12'" },
-    { name = "numpy", marker = "python_full_version < '3.12'" },
-    { name = "scipy", marker = "python_full_version < '3.12'" },
-    { name = "threadpoolctl", marker = "python_full_version < '3.12'" },
+    { name = "joblib" },
+    { name = "narwhals" },
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "threadpoolctl" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d2/eb/eaf5e07fcc0da7149b0e084f24e54edd7441b9a89ce7e034032ae97fe3a0/scikit_learn-1.9.1.tar.gz", hash = "sha256:629cada3e33e2b9bf376cdc7614a47a4140b8aedc1d836579e359736fbd82977", size = 7786908, upload-time = "2026-09-10T18:34:04.679Z" }
 wheels = [
@@ -1737,11 +1811,11 @@ resolution-markers = [
     "python_full_version == '3.12.*' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 dependencies = [
-    { name = "joblib", marker = "python_full_version >= '3.12'" },
-    { name = "narwhals", marker = "python_full_version >= '3.12'" },
-    { name = "numpy", marker = "python_full_version >= '3.12'" },
-    { name = "scipy", marker = "python_full_version >= '3.12'" },
-    { name = "threadpoolctl", marker = "python_full_version >= '3.12'" },
+    { name = "joblib" },
+    { name = "narwhals" },
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "threadpoolctl" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/6a/da/b51443e5b14fa8958d7b48adf27efd7f81b6086a30531ba38b04d03d36ef/scikit_learn-1.10.0.tar.gz", hash = "sha256:e69db5781da26e02a7b626538ca35738036431239ca29b45ce7c37a9bdc2c219", size = 7933939, upload-time = "2026-12-09T17:59:13.168Z" }
 wheels = [
@@ -1877,6 +1951,10 @@ align-ja = [
     { name = "onnxruntime" },
     { name = "unidic-lite" },
 ]
+align-phone = [
+    { name = "pocketsphinx", version = "5.0.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*'" },
+    { name = "pocketsphinx", version = "5.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.12.*'" },
+]
 benchmark = [
     { name = "editdistance" },
     { name = "soxr" },
@@ -1930,6 +2008,8 @@ requires-dist = [
     { name = "onnxruntime", marker = "extra == 'dev'", specifier = ">=1.17" },
     { name = "onnxruntime", marker = "extra == 'predict'", specifier = ">=1.17" },
     { name = "piper-plus", marker = "extra == 'tts-ja'" },
+    { name = "pocketsphinx", marker = "python_full_version == '3.12.*' and extra == 'align-phone'", specifier = ">=5.0.4,<5.1" },
+    { name = "pocketsphinx", marker = "python_full_version != '3.12.*' and extra == 'align-phone'", specifier = ">=5.0.4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-cov", marker = "extra == 'dev'" },
     { name = "python-multipart", marker = "extra == 'dev'", specifier = ">=0.0.12" },
@@ -1945,7 +2025,7 @@ requires-dist = [
     { name = "unidic-lite", marker = "extra == 'align-ja'", specifier = ">=1.0.8" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'server'", specifier = ">=0.32.0" },
 ]
-provides-extras = ["dev", "server", "tts-ja", "align", "align-ja", "predict", "denoise", "wake", "benchmark"]
+provides-extras = ["dev", "server", "tts-ja", "align", "align-ja", "align-phone", "predict", "denoise", "wake", "benchmark"]
 
 [[package]]
 name = "sherpa-onnx"

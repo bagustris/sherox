@@ -5,13 +5,14 @@
     unzip timit.zip
 
     python benchmark/benchmark_align.py boundaries --timit timit
+    python benchmark/benchmark_align.py boundaries --timit timit --backend pocketsphinx
     python benchmark/benchmark_align.py mismatch --timit timit
 
-``boundaries`` compares word times with the hand-labelled ones.
+``boundaries`` compares word (and phone) times with the hand-labelled ones.
 ``mismatch`` edits one word of each transcript and measures how often
 ``--quality-check`` notices.  Its speakers are split in two: thresholds may only
 be tuned on ``--split dev``.  Any directory with ``<speaker>/<utterance>.wav``
-(16 kHz) and ``.wrd`` files works.
+(16 kHz), ``.wrd`` and ``.phn`` files works.
 """
 from __future__ import annotations
 
@@ -27,16 +28,25 @@ import numpy as np
 from sherox import AlignmentError
 from sherox.align import load_audio
 from sherox.alignment import get_backend
-from sherox.alignment.quality import VERDICT_MISMATCH
+from sherox.alignment.quality import VERDICT_MISMATCH, align_tokens
 
 _SR = 16000
 _TOLERANCES_MS = (20, 50, 100)
+
+# TIMIT's 61 labels as CMU dictionary phones. Reduced vowels and flaps have several.
+_CMU = {
+    "ix": "IH AH", "ax": "AH IH", "ax-h": "AH IH", "axr": "ER", "ux": "UW", "hv": "HH",
+    "el": "L", "em": "M", "en": "N", "nx": "N", "eng": "NG", "dx": "T D",
+}
+_CLOSURES = {"bcl": "b", "dcl": "d", "gcl": "g", "pcl": "p", "tcl": "t", "kcl": "k"}
+_NOT_PHONES = {"h#", "pau", "epi", "q"}
 
 
 @dataclass
 class Utterance:
     wav: Path
     words: list[tuple[str, float, float]]
+    phones: list[tuple[set[str], float, float]]
 
     @property
     def speaker(self) -> str:
@@ -48,13 +58,34 @@ def _read_labels(path: Path) -> list[tuple[str, float, float]]:
     return [(label, int(start) / _SR, int(end) / _SR) for start, end, label in rows]
 
 
+def fold_phones(rows: list[tuple[str, float, float]]) -> list[tuple[set[str], float, float]]:
+    """TIMIT phones as sets of CMU phones, with each closure joined to its release."""
+    out = []
+    k = 0
+    while k < len(rows):
+        label, start, end = rows[k]
+        k += 1
+        if label in _NOT_PHONES:
+            continue
+        if label in _CLOSURES:
+            label = _CLOSURES[label]
+            released = {label, {"t": "ch", "d": "jh"}.get(label)}
+            if k < len(rows) and rows[k][0] in released:
+                label, _, end = rows[k]
+                k += 1
+        out.append((set(_CMU.get(label, label.upper()).split()), start, end))
+    return out
+
+
 def load_corpus(root: Path) -> list[Utterance]:
     corpus = [
-        Utterance(wav, _read_labels(wav.with_suffix(".wrd")))
-        for wav in sorted(root.glob("*/*.wav")) if wav.with_suffix(".wrd").is_file()
+        Utterance(wav, _read_labels(wav.with_suffix(".wrd")),
+                  fold_phones(_read_labels(wav.with_suffix(".phn"))))
+        for wav in sorted(root.glob("*/*.wav"))
+        if wav.with_suffix(".wrd").is_file() and wav.with_suffix(".phn").is_file()
     ]
     if not corpus:
-        raise SystemExit(f"No <speaker>/<utterance>.wav with .wrd files in {root}")
+        raise SystemExit(f"No <speaker>/<utterance>.wav with .wrd and .phn files in {root}")
     return corpus
 
 
@@ -68,14 +99,25 @@ def _init_worker(name: str, model_dir: Optional[str]) -> None:
     _backend = get_backend(name, model_dir=model_dir, num_threads=1, language="en")
 
 
-def _boundary_errors(utt: Utterance) -> Optional[list[tuple[float, float]]]:
-    """Signed ``(start, end)`` errors in seconds of the aligned words, ``None`` on failure."""
+def _boundary_errors(utt: Utterance) -> dict:
+    """Signed errors in seconds, one ``(start, end)`` row per aligned word and phone."""
+    with_phones = "phone" in _backend.unit_types
+    out = {"num_words": len(utt.words), "num_phones": len(utt.phones), "words": [], "phones": []}
     try:
-        got = _backend.align(load_audio(str(utt.wav)), _SR, [w for w, _, _ in utt.words], "en")
+        got = _backend.align_detailed(
+            load_audio(str(utt.wav)), _SR, [w for w, _, _ in utt.words], "en",
+            units="phone" if with_phones else None)
     except AlignmentError:
-        return None
-    return [(a.start - s, a.end - e) for a, (_, s, e) in zip(got, utt.words)
-            if a.start is not None]
+        return {**out, "failed": True}
+    out["words"] = [(a.start - s, a.end - e) for a, (_, s, e) in zip(got.words, utt.words)
+                    if a.start is not None]
+    if with_phones:
+        phones = [u for w in got.units.words for u in w.units]
+        pairs = align_tokens([p[0] for p in utt.phones], [False] * len(utt.phones),
+                             [{p.unit} for p in phones])
+        out["phones"] = [(phones[j].start - utt.phones[i][1], phones[j].end - utt.phones[i][2])
+                         for i, j, match in pairs if match]
+    return out
 
 
 def make_mismatches(utt: Utterance, vocabulary: list[str]) -> dict[str, list[str]]:
@@ -113,9 +155,9 @@ def _judge(job: tuple[Utterance, list[str]]) -> list[dict]:
 
 # ── Reports ──────────────────────────────────────────────────────────────────
 
-def print_boundaries(errors: list, total: int) -> None:
+def print_boundaries(title: str, errors: list, total: int) -> None:
     ms = np.abs(np.array(errors)) * 1000
-    print(f"words: {len(ms)} of {total} compared ({len(ms) / total:.1%})")
+    print(f"{title}: {len(ms)} of {total} compared ({len(ms) / total:.1%})")
     for side, column in (("start", 0), ("end", 1)):
         e = ms[:, column]
         within = ", ".join(f"{(e <= t).mean():.1%} within {t} ms" for t in _TOLERANCES_MS)
@@ -183,9 +225,11 @@ def main() -> None:
         if args.task == "boundaries":
             results = list(pool.map(_boundary_errors, corpus, chunksize=4))
             print(f"{len(corpus)} utterances, {len({u.speaker for u in corpus})} speakers, "
-                  f"{sum(r is None for r in results)} not aligned at all")
-            print_boundaries([row for r in results if r for row in r],
-                             sum(len(u.words) for u in corpus))
+                  f"{sum('failed' in r for r in results)} not aligned at all")
+            for tier in ("words", "phones"):
+                errors = [row for r in results for row in r[tier]]
+                if errors:
+                    print_boundaries(tier, errors, sum(r[f"num_{tier}"] for r in results))
         else:
             # Everyone reads sa1 and sa2: they would be in both splits.
             corpus = [u for u in corpus if not u.wav.stem.startswith("sa")]
