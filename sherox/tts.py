@@ -150,6 +150,7 @@ from typing import Optional
 
 import numpy as np
 from rich.console import Console
+from rich.markup import escape
 
 from . import AudioError, ConfigError
 from .config import TtsConfig
@@ -562,11 +563,11 @@ _LANGUAGE_ALIASES = {
 
 
 def _info(msg: str) -> None:
-    _console.print(f"[bold green]\\[info][/bold green] {msg}")
+    _console.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
 
 def _error(msg: str) -> None:
-    _err_console.print(f"[bold red]\\[error][/bold red] {msg}")
+    _err_console.print(f"[bold red]\\[error][/bold red] {escape(msg)}")
     raise ConfigError(msg)
 
 

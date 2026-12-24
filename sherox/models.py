@@ -29,6 +29,7 @@ import argparse
 from typing import Optional
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 # ── ASR model registry ────────────────────────────────────────────────────────
@@ -250,15 +251,15 @@ def print_model_table(module_filter: str = "all", no_color: bool = False) -> Non
 
     if module_filter in ("asr", "all"):
         for name, lang, pipeline, size, notes in _ASR_MODELS:
-            table.add_row("asr", name, lang, pipeline, size, notes)
+            table.add_row("asr", name, lang, pipeline, size, escape(notes))
 
     if module_filter in ("tts", "all"):
         for name, lang, pipeline, size, notes in _TTS_MODELS:
-            table.add_row("tts", name, lang, pipeline, size, notes)
+            table.add_row("tts", name, lang, pipeline, size, escape(notes))
 
     if module_filter in ("other", "all"):
         for mod, name, lang, pipeline, size, notes in _OTHER_MODELS:
-            table.add_row(mod, name, lang, pipeline, size, notes)
+            table.add_row(mod, name, lang, pipeline, size, escape(notes))
 
     console.print(table)
     console.print(

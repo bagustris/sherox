@@ -41,6 +41,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 from rich.console import Console
+from rich.markup import escape
 
 from . import ConfigError
 from .asr_engine import _require_sherpa_onnx, build_vad
@@ -105,11 +106,11 @@ _PALETTE = [
 
 
 def _info(msg: str) -> None:
-    _console.print(f"[bold green]\\[info][/bold green] {msg}")
+    _console.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
 
 def _error(msg: str) -> None:
-    _err_console.print(f"[bold red]\\[error][/bold red] {msg}")
+    _err_console.print(f"[bold red]\\[error][/bold red] {escape(msg)}")
     raise ConfigError(msg)
 
 
@@ -246,7 +247,7 @@ def enroll_speaker_mic(
         vad_min_speech_duration, capture_rate,
     ))
 
-    _console.print(f"\n[bold yellow]Enrolling '{name}' from microphone.[/bold yellow]")
+    _console.print(f"\n[bold yellow]Enrolling '{escape(name)}' from microphone.[/bold yellow]")
     _console.print("Press [bold]Ctrl+C[/bold] when done speaking.\n")
 
     audio = mic_stream(capture_rate=capture_rate, chunk_size=chunk_size)
@@ -366,7 +367,7 @@ def run_wav(cfg: SidConfig, speakers: Dict[str, List[str]]) -> None:
     samples, sr = _load_wav_flat(cfg.wav)
     name = _identify(extractor, manager, samples, sr, cfg.threshold)
     colour = "bright_cyan" if name != "unknown" else "yellow"
-    _console.print(f"{_PREFIX}[bold {colour}]{name}[/bold {colour}]")
+    _console.print(f"{_PREFIX}[bold {colour}]{escape(name)}[/bold {colour}]")
 
 
 def run_mic(cfg: SidConfig, speakers: Dict[str, List[str]]) -> None:
@@ -386,7 +387,7 @@ def run_mic(cfg: SidConfig, speakers: Dict[str, List[str]]) -> None:
         c = _colour_for(name, colour_map, next_idx)
         sys.stdout.write(f"\r{' ' * 44}\r")
         sys.stdout.flush()
-        _console.print(f"{_PREFIX}[bold {c}]{name}[/bold {c}]")
+        _console.print(f"{_PREFIX}[bold {c}]{escape(name)}[/bold {c}]")
 
     audio = mic_stream(capture_rate=cfg.capture_rate, chunk_size=cfg.chunk_size)
     _info("Listening on microphone — press Ctrl+C to stop.\n")

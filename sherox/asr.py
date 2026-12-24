@@ -105,6 +105,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from rich.console import Console
+from rich.markup import escape
 
 from . import ConfigError
 from . import model_cache
@@ -134,11 +135,11 @@ _json_mode: bool = False
 
 def _info(msg: str) -> None:
     dest = _err_console if _json_mode else _console
-    dest.print(f"[bold green]\\[info][/bold green] {msg}")
+    dest.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
 
 def _error(msg: str) -> None:
-    _err_console.print(f"[bold red]\\[error][/bold red] {msg}")
+    _err_console.print(f"[bold red]\\[error][/bold red] {escape(msg)}")
     raise ConfigError(msg)
 
 

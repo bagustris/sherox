@@ -6,6 +6,7 @@ from typing import Callable
 
 from audiokit import safe_tar_members  # noqa: F401  re-exported; shared impl
 from rich.console import Console
+from rich.markup import escape
 
 from . import SherpaError
 
@@ -14,11 +15,11 @@ _err_console = Console(stderr=True)
 
 
 def _info(msg: str) -> None:
-    _console.print(f"[bold green]\\[info][/bold green] {msg}")
+    _console.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
 
 def _error(msg: str) -> None:
-    _err_console.print(f"[bold red]\\[error][/bold red] {msg}")
+    _err_console.print(f"[bold red]\\[error][/bold red] {escape(msg)}")
     raise SherpaError(msg)
 
 
@@ -54,7 +55,7 @@ def download_file(url: str, dest: Path | str, *, to_stderr: bool = False) -> Non
     log = _err_console if to_stderr else _console
 
     def info(msg: str) -> None:
-        log.print(f"[bold green]\\[info][/bold green] {msg}")
+        log.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
     info(f"Downloading from:\n  {url}")
     info("This may take a few minutes…")

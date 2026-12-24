@@ -29,6 +29,7 @@ from types import SimpleNamespace
 
 import numpy as np
 from rich.console import Console
+from rich.markup import escape
 
 from . import ConfigError
 from .asr_engine import build_vad
@@ -60,11 +61,11 @@ _TEN_VAD_MODEL_URLS = {
 
 
 def _info(msg: str) -> None:
-    _console.print(f"[bold green]\\[info][/bold green] {msg}")
+    _console.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
 
 def _error(msg: str) -> None:
-    _err_console.print(f"[bold red]\\[error][/bold red] {msg}")
+    _err_console.print(f"[bold red]\\[error][/bold red] {escape(msg)}")
     raise ConfigError(msg)
 
 

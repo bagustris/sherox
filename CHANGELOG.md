@@ -41,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transfer ends short of the advertised size (the partial file is kept so a
   retry resumes), and accepts `to_stderr=True` to keep stdout clean.
 
+### Fixed
+- Text in square brackets is no longer lost from console output: messages
+  showed `song [live].wav` as `song .wav`, a path containing `[/x]` crashed
+  with a rich `MarkupError` instead of the real error, speaker names were cut
+  the same way, and `sherox list-models` dropped `[align]` from the install hint.
+
 ## [0.9.0] - 2026-07-15
 
 ### Added
