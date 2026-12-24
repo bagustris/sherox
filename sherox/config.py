@@ -252,7 +252,16 @@ class WakeConfig:
 class PredictConfig:
     """Configuration for ONNX bundle inference (sherox.predict)."""
 
-    model_dir: str = ""     # bundle directory containing manifest.json
+    # The bundle: a directory containing manifest.json, or a Hugging Face model
+    # repository (<user>/<name>) at a full commit hash.
+    model_dir: str = ""
+    hf_repo: str = ""
+    revision: str = ""
+
+    # The input; exactly one of these.
     features: str = ""      # CSV with a header of feature names
+    audio: list[str] = field(default_factory=list)      # audio files
+    segments: str = ""      # CSV with the columns file, start, end
+
     device: str = "cpu"     # cpu | cuda; no silent fallback
     num_threads: int = 4
