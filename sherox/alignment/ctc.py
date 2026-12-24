@@ -29,22 +29,26 @@ import numpy as np
 from .. import AlignmentError, ConfigError, ModelNotFoundError
 from .. import model_cache
 from ..utils import download_file as _download_file
-from . import japanese
+from . import japanese, quality
 from .base import (
     STATUS_ALIGNED,
     STATUS_UNALIGNED,
     AlignerBackend,
+    DetailedAlignment,
     WordAlignment,
 )
 
 DEFAULT_MODEL_NAME = "wav2vec2-base-960h-onnx"
-_HF_BASE = "https://huggingface.co/Xenova/wav2vec2-base-960h/resolve/main"
+# Pinned revisions, so every install aligns with the same model.
+_HF_BASE = (
+    "https://huggingface.co/Xenova/wav2vec2-base-960h/resolve/"
+    "a19f851b3d42865797e410752b4c570c871e4825"
+)
 _DEFAULT_MODEL_FILES = {
     "model.onnx": f"{_HF_BASE}/onnx/model_quantized.onnx",
     "vocab.json": f"{_HF_BASE}/vocab.json",
     "preprocessor_config.json": f"{_HF_BASE}/preprocessor_config.json",
 }
-# Pinned revision, so every install aligns with the same model.
 _HF_BASE_JA = (
     "https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx/resolve/"
     "abf0bd2a4c52bfcb958f2200508100007712cc09"
@@ -285,12 +289,32 @@ def _require_onnxruntime():
     return onnxruntime
 
 
+# ── Text ─────────────────────────────────────────────────────────────────────
+
+@dataclass
+class _Token:
+    """One character of a word's spoken form and, once aligned, its frames."""
+
+    text: str
+    id: Optional[int]                   # None if the model has no such token
+    span: Optional[tuple[int, int, float]] = None   # see ctc_forced_align
+
+
+def _is_spoken(ch: str) -> bool:
+    """Whether a character stands for something said, unlike punctuation."""
+    category = unicodedata.category(ch)
+    if category in ("Mn", "Mc"):
+        return "VARIATION SELECTOR" not in unicodedata.name(ch, "")
+    return category[0] in "LN" or category == "Sc" or ch in "%‰&@#°+=±×÷−"
+
+
 # ── Backend ──────────────────────────────────────────────────────────────────
 
 class CtcOnnxBackend(AlignerBackend):
     """Character-level CTC forced alignment with an ONNX acoustic model."""
 
     name = "ctc"
+    has_diagnostics = True
 
     def __init__(
         self,
@@ -362,6 +386,10 @@ class CtcOnnxBackend(AlignerBackend):
             for tok, i in vocab.items()
             if len(tok) == 1 and tok not in _DELIMITER_CANDIDATES
         }
+        self._id_chars = {i: tok for tok, i in self._char_ids.items() if not tok.isspace()}
+        # What the model emits where no character is said.
+        self._silent_ids = [i for tok, i in vocab.items()
+                            if i == blank or tok in _DELIMITER_CANDIDATES or tok.isspace()]
         # Hiragana but no kanji: Japanese words must be given as their reading.
         self.kana_only = "あ" in self._char_ids and not any(
             "\u4e00" <= tok <= "\u9fff" for tok in self._char_ids
@@ -387,18 +415,25 @@ class CtcOnnxBackend(AlignerBackend):
         Punctuation and out-of-vocabulary characters are skipped (the original
         word, punctuation included, is still reported in the output).
         """
-        ids: list[int] = []
-        for ch in unicodedata.normalize("NFKC", word):
-            for variant in (ch, ch.upper(), ch.lower()):
-                tok = self._char_ids.get(variant)
-                if tok is not None:
-                    ids.append(tok)
-                    break
-        return ids
+        return [t.id for t in self._tokens(word) if t.id is not None]
+
+    def _tokens(self, spoken: str) -> list[_Token]:
+        """The characters of ``spoken`` except punctuation the model can't emit."""
+        tokens = []
+        for ch in unicodedata.normalize("NFKC", spoken):
+            variant = next((v for v in (ch, ch.upper(), ch.lower()) if v in self._char_ids), None)
+            if variant is not None:
+                tokens.append(_Token(variant, self._char_ids[variant]))
+            elif _is_spoken(ch):
+                tokens.append(_Token(ch, None))
+        return tokens
+
+    def _reads_kana(self, language: str) -> bool:
+        return self.kana_only and normalize_language(language) == "ja"
 
     def _spoken_forms(self, words: list[str], language: str) -> list[str]:
         """The text to align for each word: its reading for a kana model."""
-        if self.kana_only and normalize_language(language) == "ja":
+        if self._reads_kana(language):
             return japanese.readings(words, keep_katakana=self.has_katakana)
         return words
 
@@ -464,53 +499,106 @@ class CtcOnnxBackend(AlignerBackend):
         words: list[str],
         language: str,
     ) -> list[WordAlignment]:
+        return self.align_detailed(audio, sample_rate, words, language).words
+
+    def align_detailed(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        words: list[str],
+        language: str,
+        diagnostics: bool = False,
+    ) -> DetailedAlignment:
         if self.languages is not None and normalize_language(language) not in self.languages:
             raise ConfigError(
                 f"Language '{language}' is not supported by the loaded alignment "
                 f"model '{self.model_name}' ({', '.join(sorted(self.languages))})."
             )
+        self.check_support(diagnostics)
         if sample_rate != _SAMPLE_RATE:
             raise AlignmentError(f"Expected {_SAMPLE_RATE} Hz audio, got {sample_rate} Hz")
         if audio.size < _MIN_SAMPLES:
             raise AlignmentError("Audio is too short to align (< 25 ms).")
 
-        # Build the label sequence, remembering which word each label belongs to.
+        tokens = [self._tokens(spoken) for spoken in self._spoken_forms(words, language)]
+        # Build the label sequence, remembering which token each label belongs to.
         labels: list[int] = []
-        owner: list[int] = []       # word index per label, -1 for delimiters
-        word_label_range: dict[int, tuple[int, int]] = {}
-        for i, w in enumerate(self._spoken_forms(words, language)):
-            ids = self.tokenize_word(w)
-            if not ids:
-                continue
-            if labels and self.delimiter_id is not None:
+        owner: list[Optional[_Token]] = []      # None for delimiters
+        for word_tokens in tokens:
+            known = [t for t in word_tokens if t.id is not None]
+            if known and labels and self.delimiter_id is not None:
                 labels.append(self.delimiter_id)
-                owner.append(-1)
-            word_label_range[i] = (len(labels), len(labels) + len(ids))
-            labels.extend(ids)
-            owner.extend([i] * len(ids))
+                owner.append(None)
+            labels.extend(t.id for t in known)
+            owner.extend(known)
 
-        results = [
-            WordAlignment(index=i, word=w, status=STATUS_UNALIGNED)
-            for i, w in enumerate(words)
-        ]
-        if not labels:
-            return results      # nothing alignable: every word reported unaligned
+        log_probs = None
+        to_seconds = None
+        if labels or diagnostics:
+            # Reject inputs whose trellis cannot fit *before* spending time on inference.
+            check_trellis_size((audio.size - _MIN_SAMPLES) // _HOP + 1, 2 * len(labels) + 1)
+            log_probs = self._log_probs(audio)
+            spans = ctc_forced_align(log_probs, labels, self.blank_id)
+            for token, span in zip(owner, spans):
+                if token is not None:
+                    token.span = span
+            frame_to_seconds = _frame_to_seconds(audio.size, log_probs.shape[0], sample_rate)
+            duration = audio.size / sample_rate
 
-        # Reject inputs whose trellis cannot fit *before* spending time on inference.
-        check_trellis_size((audio.size - _MIN_SAMPLES) // _HOP + 1, 2 * len(labels) + 1)
-        log_probs = self._log_probs(audio)
-        spans = ctc_forced_align(log_probs, labels, self.blank_id)
-        to_seconds = _frame_to_seconds(audio.size, log_probs.shape[0], sample_rate)
-        duration = audio.size / sample_rate
+            def to_seconds(frame: int) -> float:
+                return round(min(frame_to_seconds(frame), duration), 3)
 
-        for i, (lo, hi) in word_label_range.items():
-            word_spans = [spans[j] for j in range(lo, hi)]
-            frames = sum(e - s for s, e, _ in word_spans)
-            r = results[i]
-            r.start = round(min(to_seconds(word_spans[0][0]), duration), 3)
-            r.end = round(min(to_seconds(word_spans[-1][1]), duration), 3)
-            r.score = round(
-                sum(p * (e - s) for s, e, p in word_spans) / frames, 4
-            )
-            r.status = STATUS_ALIGNED
-        return results
+        def timing(aligned: list[_Token]) -> dict:
+            """start, end, score and status of the stretch covered by ``aligned``."""
+            known = [t.span for t in aligned if t.span is not None]
+            if not known:               # nothing alignable
+                return {"status": STATUS_UNALIGNED}
+            frames = sum(e - s for s, e, _ in known)
+            return {
+                "start": to_seconds(known[0][0]),
+                "end": to_seconds(known[-1][1]),
+                "score": round(sum(p * (e - s) for s, e, p in known) / frames, 4),
+                "status": STATUS_ALIGNED,
+            }
+
+        return DetailedAlignment(
+            words=[WordAlignment(index=i, word=w, **timing(tokens[i]))
+                   for i, w in enumerate(words)],
+            diagnostics=self._diagnose(words, tokens, log_probs, timing, to_seconds, language)
+            if diagnostics else None,
+        )
+
+    # -- diagnostics ----------------------------------------------------
+
+    def _diagnose(
+        self, words, tokens, log_probs, timing, to_seconds, language
+    ) -> quality.Diagnostics:
+        """Compare the forced alignment with what the model hears without a transcript."""
+        best = log_probs.argmax(axis=1)
+        heard = []
+        for frame, tok in enumerate(best):
+            if tok in self._id_chars and (frame == 0 or best[frame - 1] != tok):
+                last = frame + 1
+                while last < len(best) and best[last] == tok:
+                    last += 1
+                heard.append(quality.Heard(self._id_chars[tok], frame, last))
+        # Per frame, how much less likely the forced path is than the best one. Between
+        # characters it does not matter which silent token (blank or delimiter) it is.
+        forced = log_probs[:, self._silent_ids].max(axis=1)
+        for token in (t for word_tokens in tokens for t in word_tokens if t.span):
+            start, end, _ = token.span
+            forced[start:end] = log_probs[start:end, token.id]
+        log_ratio = forced - log_probs.max(axis=1)
+        return quality.diagnose(
+            [quality.Expected(
+                word=word,
+                tokens=[t.text for t in word_tokens if t.id is not None],
+                unsupported=[t.text for t in word_tokens if t.id is None],
+                spans=[t.span[:2] for t in word_tokens if t.span],
+                score=timing(word_tokens).get("score"),
+            ) for word, word_tokens in zip(words, tokens)],
+            heard,
+            log_ratio,
+            to_seconds,
+            variants=japanese.sound_variants if self._reads_kana(language) else None,
+        )

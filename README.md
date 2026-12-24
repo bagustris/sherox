@@ -16,7 +16,7 @@ Supported tasks:
 - Keyword Spotting (KWS): `sherox.kws`
 - Wake-word Detection: `sherox.wake`
 - Speech Segmentation: `sherox.segment`
-- Forced Alignment (word timestamps): `sherox.align`
+- Forced Alignment (word timestamps, transcript check): `sherox.align`
 - Classification/regression with exported ONNX bundles (e.g. from Nkululeko): `sherox.predict`
 
 ## Features
@@ -450,6 +450,9 @@ sherox.align --wav audio.wav --transcript transcript.txt \
 --pretokenized           Japanese: transcript words are already space-separated
 --output PATH            Write JSON here (default: stdout)
 --backend {ctc}          Alignment backend (default: ctc)
+--quality-check [{warn,fail}]
+                         Check that the transcript matches the audio; warn (default)
+                         or exit with an error
 --model-dir DIR          Custom CTC ONNX model directory (default: auto-downloaded)
 --device {cpu,cuda}      Inference device (default: cpu)
 --threads INT            CPU thread count (default: 4)

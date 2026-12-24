@@ -4,6 +4,7 @@ Japanese is written without spaces and mostly in kanji, while the default
 Japanese model emits hiragana.  :func:`segment` splits a transcript into words
 and :func:`readings` gives the hiragana of each word; both use ``fugashi`` with
 the ``unidic-lite`` dictionary (optional extra ``align-ja``), imported lazily.
+:func:`sound_variants` works on kana and needs no dictionary.
 """
 from __future__ import annotations
 
@@ -253,6 +254,48 @@ def readings(words: list[str], keep_katakana: bool = False) -> list[str]:
         out[owner[start]] += reading
     return [reading if _MAY_HAVE_READING_RE.search(w) else kana
             for w, reading, kana in zip(plain, out, kana_only)]
+
+
+# ── Kana ─────────────────────────────────────────────────────────────────────
+
+_SMALL_VOWELS = set("ぁぃぅぇぉ")
+_NO_VOWEL = set("っん")
+_SAME_SOUND = str.maketrans("ぢづを", "じずお")
+
+
+def is_kana(ch: str) -> bool:
+    return bool(_KANA_RE.fullmatch(ch))
+
+
+def _vowel(ch: str) -> str:
+    """``"A"``, ``"I"``, ``"U"``, ``"E"`` or ``"O"`` of a kana, or ``""``."""
+    if ch == "ー" or ch in _NO_VOWEL or not is_kana(ch):
+        return ""
+    return unicodedata.name(ch)[-1]         # "HIRAGANA LETTER SMALL YA" → "A"
+
+
+def sound_variants(chars: list[str]) -> list[list[str]]:
+    """Ways to write the same sounds, one character for one, as written first.
+
+    Two spellings of one pronunciation have a variant in common at every
+    position: とおり, とうり and とーり are all とおり, ねぇ and ねえ are ねえ, and
+    ぢ, づ and を are じ, ず and お; a final は or へ, usually the particle, can
+    be わ or え.
+    """
+    out: list[str] = []
+    for c in (to_hiragana(c).translate(_SAME_SOUND) for c in chars):
+        before = _vowel(out[-1]) if out else ""
+        if c == "ー" and before:
+            c = "あいうえお"["AIUEO".index(before)]
+        elif (before, c) in {("O", "う"), ("E", "い")}:
+            c = "お" if c == "う" else "え"
+        elif c in _SMALL_VOWELS and _vowel(c) == before:
+            c = chr(ord(c) + 1)                 # ぁ → あ
+        out.append(c)
+    variants = [[to_hiragana(c) for c in chars], out]
+    if len(out) > 1 and out[-1] in "はへ":
+        variants.append([*out[:-1], {"は": "わ", "へ": "え"}[out[-1]]])
+    return variants
 
 
 # ── Segmentation ─────────────────────────────────────────────────────────────

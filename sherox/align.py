@@ -17,6 +17,9 @@ Usage:
     sherox.align --wav audio.wav --transcript t.txt --language fr \\
                  --model-dir models/my-ctc-model
 
+    # Check whether the transcript matches the audio ("fail" exits with an error):
+    sherox.align --wav audio.wav --transcript t.txt --quality-check
+
 Requires the optional ``align`` extra (``pip install 'sherox[align]'``).
 The JSON schema is documented in ALIGN_MODEL.md.  Logs go to stderr so that
 stdout carries only JSON when ``--output`` is omitted.
@@ -32,7 +35,14 @@ from rich.console import Console
 from rich.text import Text
 
 from . import AlignmentError, AudioError, ConfigError, SherpaError
-from .alignment import AlignmentResult, available_backends, get_backend, split_words
+from .alignment import (
+    AlignmentResult,
+    DetailedAlignment,
+    available_backends,
+    backend_class,
+    get_backend,
+    split_words,
+)
 from .alignment import japanese
 from .audio import read_wav
 from .utils import run_cli as _run_cli, write_stdout, write_text_atomic
@@ -87,6 +97,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Alignment backend",
     )
     parser.add_argument(
+        "--quality-check", nargs="?", default="off", const="warn",
+        choices=["off", "warn", "fail"],
+        help="Also output diagnostics on how well the transcript matches the "
+             "audio, and warn about problems, or fail if a mismatch is suspected "
+             "or the model lacks some characters (the option alone means warn)",
+    )
+    parser.add_argument(
         "--model-dir", default="", metavar="DIR",
         help="Backend model directory (default: auto-downloaded model)",
     )
@@ -136,7 +153,10 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
     """Validate inputs, run the backend and package the result."""
     if args.threads <= 0:
         _error(f"--threads must be > 0, got {args.threads}")
+    check = args.quality_check != "off"
     is_japanese = japanese.is_japanese(args.language)
+    # Before any model is downloaded:
+    backend_class(args.backend).check_support(check)
     segment = is_japanese and not args.pretokenized
     transcript = load_transcript(args.transcript, unwrap_japanese=segment)
     audio = load_audio(args.wav)
@@ -153,10 +173,15 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
     )
     _info(f"Aligning {len(words)} words ({audio.size / _SAMPLE_RATE:.1f}s) "
           f"with backend '{backend.name}' on {args.device}…")
-    aligned = backend.align(audio, _SAMPLE_RATE, words, args.language)
-    if len(aligned) != len(words):  # backend contract violation
+    if check:
+        detailed = backend.align_detailed(
+            audio, _SAMPLE_RATE, words, args.language, diagnostics=True)
+    else:
+        detailed = DetailedAlignment(
+            backend.align(audio, _SAMPLE_RATE, words, args.language))
+    if len(detailed.words) != len(words):  # backend contract violation
         raise AlignmentError(
-            f"Backend returned {len(aligned)} words for {len(words)} input words"
+            f"Backend returned {len(detailed.words)} words for {len(words)} input words"
         )
     return AlignmentResult(
         language=args.language,
@@ -166,7 +191,8 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
         duration=audio.size / _SAMPLE_RATE,
         sample_rate=_SAMPLE_RATE,
         transcript=transcript,
-        words=aligned,
+        words=detailed.words,
+        diagnostics=detailed.diagnostics,
     )
 
 
@@ -174,6 +200,12 @@ def _main_impl() -> None:
     args = parse_args()
     try:
         result = run_alignment(args)
+        if args.quality_check == "fail" and result.diagnostics.verdict != "ok":
+            raise AlignmentError(
+                f"Quality check failed ({result.diagnostics.verdict}): "
+                f"{result.diagnostics.summary()}. Nothing was written; use "
+                "--quality-check warn to get the alignment and its diagnostics."
+            )
         payload = json.dumps(result.to_dict(), ensure_ascii=False, indent=2)
         if args.output:
             out = write_text_atomic(Path(args.output), payload + "\n")
@@ -191,6 +223,8 @@ def _main_impl() -> None:
             + (" …" if len(missed) > 10 else "")
             + ". They are kept in the output with status 'unaligned'."
         )
+    if result.diagnostics is not None and result.diagnostics.verdict != "ok":
+        _warn(f"Quality check: {result.diagnostics.verdict}: {result.diagnostics.summary()}")
 
 
 def main() -> None:
