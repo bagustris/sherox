@@ -7,8 +7,10 @@ model directory must contain an ``.onnx`` file and a ``vocab.json``
 (``{token: id}``); ``preprocessor_config.json`` is optional (used for
 ``do_normalize``).
 
-The default model is ``wav2vec2-base-960h`` (English), auto-downloaded to
-``models/wav2vec2-base-960h-onnx``.
+Default models exist for English (``wav2vec2-base-960h``) and Japanese
+(``wav2vec2-japanese-hiragana``); the one for the requested language is
+auto-downloaded to the shared cache.  The Japanese model emits hiragana, so
+words are converted to their reading first (see ``japanese.py``).
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import shutil
 import sys
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -26,6 +29,7 @@ import numpy as np
 from .. import AlignmentError, ConfigError, ModelNotFoundError
 from .. import model_cache
 from ..utils import download_file as _download_file
+from . import japanese
 from .base import (
     STATUS_ALIGNED,
     STATUS_UNALIGNED,
@@ -40,7 +44,36 @@ _DEFAULT_MODEL_FILES = {
     "vocab.json": f"{_HF_BASE}/vocab.json",
     "preprocessor_config.json": f"{_HF_BASE}/preprocessor_config.json",
 }
-DEFAULT_LANGUAGES = frozenset({"en"})
+# Pinned revision, so every install aligns with the same model.
+_HF_BASE_JA = (
+    "https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx/resolve/"
+    "abf0bd2a4c52bfcb958f2200508100007712cc09"
+)
+
+
+@dataclass(frozen=True)
+class DefaultModel:
+    """An auto-downloaded model: ``files`` maps local file names to URLs."""
+
+    name: str
+    dir_name: str
+    files: dict[str, str]
+
+
+DEFAULT_LANGUAGE = "en"
+DEFAULT_MODELS = {
+    "en": DefaultModel("wav2vec2-base-960h", DEFAULT_MODEL_NAME, _DEFAULT_MODEL_FILES),
+    "ja": DefaultModel(
+        "wav2vec2-japanese-hiragana",
+        "wav2vec2-japanese-hiragana-onnx",
+        {
+            "model.onnx": f"{_HF_BASE_JA}/onnx/model.onnx",
+            "vocab.json": f"{_HF_BASE_JA}/vocab.json",
+            "preprocessor_config.json": f"{_HF_BASE_JA}/preprocessor_config.json",
+        },
+    ),
+}
+DEFAULT_LANGUAGES = frozenset(DEFAULT_MODELS)
 _LANGUAGE_ALIASES = {"eng": "en", "english": "en", "en-us": "en", "en-gb": "en"}
 
 _BLANK_CANDIDATES = ("<pad>", "[PAD]", "<blank>", "<blk>", "[blank]")
@@ -57,6 +90,8 @@ _MAX_TRELLIS_CELLS = 400_000_000
 
 def normalize_language(language: str) -> str:
     lang = language.strip().lower().replace("_", "-")
+    if japanese.is_japanese(lang):
+        return "ja"
     return _LANGUAGE_ALIASES.get(lang, lang)
 
 
@@ -64,7 +99,7 @@ def _check_default_language(language: str) -> None:
     if normalize_language(language) not in DEFAULT_LANGUAGES:
         raise ConfigError(
             f"Language '{language}' is not supported by the default alignment "
-            f"model (supported: {', '.join(sorted(DEFAULT_LANGUAGES))}). "
+            f"models (supported: {', '.join(sorted(DEFAULT_LANGUAGES))}). "
             "Pass --model-dir with a CTC model for that language."
         )
 
@@ -174,8 +209,8 @@ def _frame_to_seconds(n_samples: int, n_frames: int, sample_rate: int):
 
 # ── Model resolution ─────────────────────────────────────────────────────────
 
-def _download_default_model(target: Path) -> None:
-    """Download the default model into ``target`` atomically.
+def _download_default_model(target: Path, files: dict[str, str]) -> None:
+    """Download a default model's ``files`` into ``target`` atomically.
 
     Files go into a process-unique temp directory next to ``target`` that is
     renamed into place only once every file has downloaded completely, so a
@@ -185,7 +220,7 @@ def _download_default_model(target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f".{target.name}.", suffix=".part", dir=target.parent))
     try:
-        for fname, url in _DEFAULT_MODEL_FILES.items():
+        for fname, url in files.items():
             # Progress goes to stderr: stdout may carry the JSON result.
             _download_file(url, tmp / fname, to_stderr=True)
         try:
@@ -197,28 +232,32 @@ def _download_default_model(target: Path) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def default_model_dir() -> Path:
-    """User-writable location of the default model (shared sherox cache)."""
-    return model_cache.cache_root() / DEFAULT_MODEL_NAME
+def default_model_dir(language: str = DEFAULT_LANGUAGE) -> Path:
+    """User-writable location of ``language``'s default model (shared sherox cache)."""
+    return model_cache.cache_root() / DEFAULT_MODELS[language].dir_name
 
 
-def resolve_model_dir(model_dir: Optional[str]) -> tuple[Path, bool]:
+def resolve_model_dir(
+    model_dir: Optional[str], language: str = DEFAULT_LANGUAGE
+) -> tuple[Path, bool]:
     """Return ``(directory, is_default_model)``, downloading the default if needed.
 
-    The default model lives in the shared cache (``SHEROX_CACHE_DIR`` or
-    ``~/.cache/sherox/models``) rather than under the installed package, so it
-    works from read-only installs.
+    ``language`` (a key of :data:`DEFAULT_MODELS`) selects the default model and
+    is ignored when ``model_dir`` is given.  Default models live in the shared cache (``SHEROX_CACHE_DIR`` or
+    ``~/.cache/sherox/models``) rather than under the installed package, so they
+    work from read-only installs.
     """
     if model_dir:
         p = Path(model_dir)
         if not p.is_dir():
             raise ModelNotFoundError(f"Alignment model directory not found: {p}")
         return p, False
-    target = default_model_dir()
-    if not all((target / f).is_file() for f in _DEFAULT_MODEL_FILES):
+    target = default_model_dir(language)
+    files = DEFAULT_MODELS[language].files
+    if not all((target / f).is_file() for f in files):
         if target.exists():          # incomplete leftovers from an older run
             shutil.rmtree(target, ignore_errors=True)
-        _download_default_model(target)
+        _download_default_model(target, files)
     return target, True
 
 
@@ -266,12 +305,16 @@ class CtcOnnxBackend(AlignerBackend):
         # Reject an unsupported language *before* downloading the default model.
         if not model_dir and language is not None:
             _check_default_language(language)
-        self.model_dir, self.is_default_model = resolve_model_dir(model_dir)
+        default_lang = DEFAULT_LANGUAGE
+        if not model_dir and language is not None:
+            default_lang = normalize_language(language)
+        self.model_dir, self.is_default_model = resolve_model_dir(model_dir, default_lang)
         self.model_name = (
-            "wav2vec2-base-960h" if self.is_default_model else self.model_dir.name
+            DEFAULT_MODELS[default_lang].name if self.is_default_model
+            else self.model_dir.name
         )
         self.languages: Optional[frozenset[str]] = (
-            DEFAULT_LANGUAGES if self.is_default_model else None
+            frozenset({default_lang}) if self.is_default_model else None
         )
         self._load_vocab()
         self._load_preprocessor()
@@ -319,6 +362,11 @@ class CtcOnnxBackend(AlignerBackend):
             for tok, i in vocab.items()
             if len(tok) == 1 and tok not in _DELIMITER_CANDIDATES
         }
+        # Hiragana but no kanji: Japanese words must be given as their reading.
+        self.kana_only = "あ" in self._char_ids and not any(
+            "\u4e00" <= tok <= "\u9fff" for tok in self._char_ids
+        )
+        self.has_katakana = "ア" in self._char_ids
 
     def _load_preprocessor(self) -> None:
         self.do_normalize = True
@@ -347,6 +395,12 @@ class CtcOnnxBackend(AlignerBackend):
                     ids.append(tok)
                     break
         return ids
+
+    def _spoken_forms(self, words: list[str], language: str) -> list[str]:
+        """The text to align for each word: its reading for a kana model."""
+        if self.kana_only and normalize_language(language) == "ja":
+            return japanese.readings(words, keep_katakana=self.has_katakana)
+        return words
 
     # -- inference -----------------------------------------------------------
 
@@ -411,7 +465,10 @@ class CtcOnnxBackend(AlignerBackend):
         language: str,
     ) -> list[WordAlignment]:
         if self.languages is not None and normalize_language(language) not in self.languages:
-            _check_default_language(language)
+            raise ConfigError(
+                f"Language '{language}' is not supported by the loaded alignment "
+                f"model '{self.model_name}' ({', '.join(sorted(self.languages))})."
+            )
         if sample_rate != _SAMPLE_RATE:
             raise AlignmentError(f"Expected {_SAMPLE_RATE} Hz audio, got {sample_rate} Hz")
         if audio.size < _MIN_SAMPLES:
@@ -421,7 +478,7 @@ class CtcOnnxBackend(AlignerBackend):
         labels: list[int] = []
         owner: list[int] = []       # word index per label, -1 for delimiters
         word_label_range: dict[int, tuple[int, int]] = {}
-        for i, w in enumerate(words):
+        for i, w in enumerate(self._spoken_forms(words, language)):
             ids = self.tokenize_word(w)
             if not ids:
                 continue

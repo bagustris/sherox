@@ -114,6 +114,14 @@ class TestRun:
         assert last["word"] == "42" and last["status"] == "unaligned"
         assert last["start"] is None and last["end"] is None and last["score"] is None
 
+    def test_words_that_look_like_markup_are_printed_as_they_are(
+            self, files, tmp_path, fake_backend, capsys):
+        files[1].write_text("Hello [/music1] [bold2]", encoding="utf-8")
+        _run(["--wav", str(files[0]), "--transcript", str(files[1]),
+              "--output", str(tmp_path / "o.json")])
+        err = " ".join(capsys.readouterr().err.split())
+        assert "[warn] 2 of 3 words" in err and "[/music1], [bold2]" in err
+
     def test_output_oserror_is_a_clean_error(self, files, tmp_path, fake_backend, capsys):
         blocker = tmp_path / "file"
         blocker.write_text("x")

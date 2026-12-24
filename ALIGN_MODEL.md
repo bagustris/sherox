@@ -11,6 +11,16 @@ sherox.align --wav audio.wav --transcript transcript.txt \
              --language en --output alignment.json
 ```
 
+For Japanese, install the `align-ja` extra and pass `--language ja` (see
+[Japanese](#japanese)):
+
+```bash
+pip install 'sherox[align-ja]'     # onnxruntime + fugashi + unidic-lite
+
+sherox.align --wav audio.wav --transcript transcript.txt \
+             --language ja --output alignment.json
+```
+
 Without `--output` the JSON is printed to stdout (logs go to stderr, so the
 stream stays valid JSON). Exit code is `1` on any runtime error (nothing is written; an existing output file is left untouched) and `2` for command-line usage errors.
 
@@ -39,9 +49,12 @@ not change when a backend is added.
 | Model | Language | Size | Location |
 |-------|----------|------|----------|
 | `wav2vec2-base-960h` (int8 ONNX, [Xenova export](https://huggingface.co/Xenova/wav2vec2-base-960h)) | `en` | ~95 MB | `~/.cache/sherox/models/wav2vec2-base-960h-onnx` (auto-downloaded on first use; override the cache root with `SHEROX_CACHE_DIR`) |
+| `wav2vec2-japanese-hiragana` (ONNX, [juujika export](https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx), pinned revision) | `ja` | ~317 MB | `~/.cache/sherox/models/wav2vec2-japanese-hiragana-onnx` (same) |
 
-The default model supports **English only**; other `--language` values are
-rejected with an error. To align another language, pass `--model-dir` pointing
+`--language` selects the model; languages other than **English and Japanese**
+are rejected with an error. The Japanese model's repository has no model card
+and states no licence or training data; check with its author before
+redistributing it. To align another language, pass `--model-dir` pointing
 at any character-level CTC model exported to ONNX:
 
 - `*.onnx` (or `model.onnx`) taking a 16 kHz waveform `(batch, samples)` and
@@ -52,6 +65,36 @@ at any character-level CTC model exported to ONNX:
 - optional `preprocessor_config.json` (`do_normalize`, default `true`).
 
 With `--model-dir` the `--language` value is just recorded in the output.
+
+### Japanese
+
+The Japanese model emits **hiragana**, so with `--language ja` sherox:
+
+1. **segments** the transcript into words. A word is a content word plus the
+   particles, auxiliaries and suffixes after it: `私は学校へ行きました。` →
+   `私は` / `学校へ` / `行きました。`. A space or a blank line always separates
+   words; a single line break inside Japanese text is treated as line wrapping
+   and ignored. If your transcript already has a space between words, pass
+   `--pretokenized` to keep them as they are;
+2. **converts each word to its hiragana reading** (kanji, katakana, numbers,
+   dates such as `4月1日`, and the symbols and Latin words the dictionary knows,
+   such as `%`, `℃`, `kg` and `NHK`), using the surrounding words as context. The
+   output still shows the word as written.
+
+Both steps use `fugashi` with the `unidic-lite` dictionary. A `--pretokenized`
+transcript written only in kana needs neither, so `sherox[align]` is enough.
+Step 2 also applies to a `--model-dir` whose vocabulary has hiragana but no
+kanji; if it has katakana too, katakana words are left as they are.
+
+Known limits: a wrong dictionary reading (names, 何 as なに/なん, counters such
+as 一人 or 4時) shifts times slightly rather than failing. Numbers of more than 8
+digits are read digit by digit unless they have thousands separators. Latin
+words the dictionary lacks (`YouTube`) have no reading and come back `unaligned`
+unless kana is attached to them (`YouTubeを` is timed by its `を` only), so write
+them in katakana for best results.
+
+From Python, `get_backend("ctc", language="ja").align(audio, 16000, words, "ja")`
+takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
 
 ## Output JSON (`schema_version` 1)
 
@@ -74,9 +117,10 @@ With `--model-dir` the `--language` value is just recorded in the output.
 ```
 
 - Every key is always present; missing values are `null`.
-- `words` has exactly one record per whitespace-separated transcript word, in
-  transcript order. `word` is the original token **including punctuation and
-  casing**. Whitespace in the transcript is normalised to single spaces.
+- `words` has exactly one record per whitespace-separated transcript word (for
+  Japanese: per segmented word), in transcript order. `word` is the original token **including punctuation and
+  casing**. Whitespace in the transcript is normalised to single spaces
+  (segmented Japanese is also put in Unicode NFC, with wrapped lines joined).
 - `start` / `end`: seconds from the start of the audio.
 - `score`: mean model posterior (0–1) over the word's frames; higher is more
   confident. Backends that cannot provide a confidence emit `null`.
@@ -106,11 +150,11 @@ With `--model-dir` the `--language` value is just recorded in the output.
 - **Transcript must match the audio.** Forced alignment always produces *a*
   result if one exists; a wrong or incomplete transcript yields low `score`s
   and misplaced words rather than an error. Use `score` to flag them.
-- **No text normalisation.** Numbers, abbreviations and symbols are not
+- **No text normalisation** (except Japanese readings, above). Numbers, abbreviations and symbols are not
   expanded ("5" → "five"), so they come back `unaligned`; write them out as
   they are spoken for best results.
-- **Word = whitespace-delimited token.** Languages written without spaces
-  (Japanese, Chinese) need pre-tokenised transcripts, and need a suitable
-  `--model-dir`; the default English model has no such vocabulary.
+- **Word = whitespace-delimited token**, except in Japanese. Other languages
+  written without spaces (Chinese, Thai) need pre-tokenised transcripts and a
+  suitable `--model-dir`.
 - **CPU by default**; `--device cuda` needs `onnxruntime-gpu` and fails with a
   clear message otherwise. The default int8 model is CPU-oriented.

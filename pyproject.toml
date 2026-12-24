@@ -53,6 +53,11 @@ tts-ja = [
 align = [
     "onnxruntime>=1.17",
 ]
+align-ja = [
+    "onnxruntime>=1.17",
+    "fugashi>=1.3",
+    "unidic-lite>=1.0.8",
+]
 denoise = [
     "noisereduce>=3.0",
 ]
