@@ -1,11 +1,15 @@
 """Tests for sherox.utils module."""
+import io
+import os
+import stat
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sherox import SherpaError
-from sherox.utils import download_file
+from sherox import ConfigError, SherpaError
+from sherox.utils import download_file, write_stdout, write_text_atomic
 
 
 class TestDownloadFile:
@@ -121,3 +125,96 @@ class TestDownloadFileRobustness:
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "Downloading from" in captured.err and "100%" in captured.err
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX file semantics")
+
+
+class TestWriteTextAtomic:
+    @staticmethod
+    def mode(path):
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def test_creates_parents_and_writes_utf8(self, tmp_path):
+        out = tmp_path / "a" / "b.json"
+        assert write_text_atomic(out, "日本\n") == out
+        assert out.read_bytes() == "日本\n".encode()
+        assert os.listdir(out.parent) == ["b.json"]
+
+    @posix_only
+    @pytest.mark.parametrize("mode", [0o644, 0o600, 0o664])
+    def test_existing_file_keeps_its_permissions(self, tmp_path, mode):
+        out = tmp_path / "o.json"
+        out.write_text("old")
+        out.chmod(mode)
+        write_text_atomic(out, "new")
+        assert (out.read_text(), self.mode(out)) == ("new", mode)
+
+    @posix_only
+    def test_new_file_follows_the_umask(self, tmp_path):
+        old = os.umask(0o027)
+        try:
+            write_text_atomic(tmp_path / "o.json", "x")
+        finally:
+            os.umask(old)
+        assert self.mode(tmp_path / "o.json") == 0o640
+
+    @posix_only
+    @pytest.mark.parametrize("target_exists", [True, False])
+    def test_symlink_is_followed(self, tmp_path, target_exists):
+        (tmp_path / "runs").mkdir()
+        target = tmp_path / "runs" / "42.json"
+        if target_exists:
+            target.write_text("old")
+        link = tmp_path / "latest.json"
+        link.symlink_to("runs/42.json")
+        write_text_atomic(link, "new")
+        assert link.is_symlink() and target.read_text() == "new"
+
+    @posix_only
+    def test_pipe_is_written_directly(self, tmp_path):
+        read_fd, write_fd = os.pipe()
+        try:
+            write_text_atomic(Path(f"/dev/fd/{write_fd}"), "data")
+            assert os.read(read_fd, 100) == b"data"
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    @pytest.mark.parametrize("error,expected", [
+        (OSError("disk full"), ConfigError), (KeyboardInterrupt(), KeyboardInterrupt),
+    ])
+    def test_failure_keeps_old_file_and_leaves_no_temp_file(self, tmp_path, error, expected):
+        out = tmp_path / "o.json"
+        out.write_text("old")
+        with patch("os.replace", side_effect=error), pytest.raises(expected):
+            write_text_atomic(out, "new")
+        assert os.listdir(tmp_path) == ["o.json"] and out.read_text() == "old"
+
+    def test_text_that_is_not_encodable(self, tmp_path):
+        with pytest.raises(ConfigError, match="Could not write output"):
+            write_text_atomic(tmp_path / "o.json", "\ud800")
+        assert os.listdir(tmp_path) == []
+
+    def test_directory_is_an_error(self, tmp_path):
+        with pytest.raises(ConfigError, match="Could not write output"):
+            write_text_atomic(tmp_path, "x")
+
+
+class TestWriteStdout:
+    def test_utf8_in_any_locale_and_in_order(self, monkeypatch):
+        raw = io.BytesIO()
+        monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+        sys.stdout.write("first ")
+        write_stdout("日本")
+        assert raw.getvalue() == "first 日本".encode()
+
+    def test_text_only_stream(self, monkeypatch):
+        stream = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", stream)
+        write_stdout("日本")
+        assert stream.getvalue() == "日本"
+
+    def test_text_that_is_not_encodable(self):
+        with pytest.raises(ConfigError, match="Could not write output"):
+            write_stdout("\ud800")

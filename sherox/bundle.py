@@ -17,6 +17,7 @@ inconsistent is an error: nothing is guessed, zero-filled or unpickled.
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional, Sequence, Union
@@ -45,6 +46,7 @@ _SOURCE_ROLES = {
     "argmax": ("probabilities", "scores"),
     "value": ("value",),
 }
+_PROVIDERS = {"cpu": "CPUExecutionProvider", "cuda": "CUDAExecutionProvider"}
 _BATCH_ROWS = 1024
 _PROBABILITY_TOLERANCE = 1e-3
 
@@ -82,6 +84,7 @@ class BundleSpec:
     prediction_output: str
     input_stage: str            # raw | transformed
     allow_nan: bool
+    target_factor: float        # multiplies regression outputs
     manifest: dict[str, Any] = field(repr=False, compare=False)
 
 
@@ -237,14 +240,33 @@ def _parse_preprocessing(manifest: dict) -> tuple[str, bool]:
             f"Unsupported bundle: preprocessing outside the ONNX graph ({external}). "
             "Export the fitted transforms inside the graph."
         )
-    features = manifest.get("features", {})
-    scale = features.get("scale") if isinstance(features, dict) else None
+    scale = None
+    if "features" in manifest:
+        scale = _get(manifest, "features", dict, "manifest.json").get("scale")
     if stage == "raw" and scale and scale not in embedded:
         raise ConfigError(
             f"Invalid bundle: the model was trained with '{scale}' scaling, but the "
             "manifest does not list it as embedded in the graph"
         )
     return stage, allow_nan
+
+
+def _parse_target_factor(manifest: dict, task: str) -> float:
+    """Return the factor that brings a regression output back to its scale."""
+    if task != "regression" or "target_divide_by" not in manifest:
+        return 1.0
+    factor = manifest["target_divide_by"]
+    if (
+        isinstance(factor, bool)
+        or not isinstance(factor, (int, float))
+        or not math.isfinite(factor)
+        or factor == 0
+    ):
+        raise ConfigError(
+            f"Invalid bundle: target_divide_by must be a finite, non-zero number, "
+            f"got {factor!r}"
+        )
+    return float(factor)
 
 
 def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
@@ -278,12 +300,13 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
     onnx = _get(manifest, "onnx", dict, "manifest.json")
     graph_input = _get(onnx, "input", dict, "manifest.onnx")
     shape = _get(graph_input, "shape", list, "manifest.onnx.input")
-    if len(shape) != 2 or shape[1] != len(columns):
+    # type() and not ==, because JSON 1.0 and true both equal 1.
+    if len(shape) != 2 or type(shape[1]) is not int or shape[1] != len(columns):
         raise ConfigError(
             f"Invalid bundle: input shape {shape} does not match "
             f"[batch, {len(columns)}] from the feature schema"
         )
-    if shape[0] not in (None, 1):
+    if shape[0] is not None and (type(shape[0]) is not int or shape[0] != 1):
         raise ConfigError(
             f"Unsupported bundle: fixed batch size {shape[0]} (use a dynamic batch axis)"
         )
@@ -322,8 +345,81 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
         prediction_output=pred_output,
         input_stage=stage,
         allow_nan=allow_nan,
+        target_factor=_parse_target_factor(manifest, task),
         manifest=manifest,
     )
+
+
+# ── External tensor data ─────────────────────────────────────────────────────
+
+# Protobuf fields that can lead from a ModelProto to a TensorProto.
+_ONNX_CHILDREN = {
+    "model": {7: "graph", 20: "training", 25: "function"},
+    "training": {1: "graph", 2: "graph"},
+    "function": {7: "node", 11: "attribute"},
+    "graph": {1: "node", 5: "tensor", 15: "sparse"},
+    "node": {5: "attribute"},
+    "attribute": {
+        5: "tensor", 6: "graph", 10: "tensor", 11: "graph", 22: "sparse", 23: "sparse",
+    },
+    "sparse": {1: "tensor", 2: "tensor"},
+}
+_TENSOR_EXTERNAL_FIELDS = (13, 14)     # external_data, data_location
+# Tree models store millions of numbers as separate fields; skip them in bulk.
+_NUMBER_RUN = re.compile(rb"(?:\x3d.{4})+|(?:\x40[\x80-\xff]*[\x00-\x7f])+", re.DOTALL)
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+        if shift >= 70:
+            raise ValueError("invalid protobuf number")
+
+
+def _uses_external_data(data: bytes, start: int, end: int, kind: str = "model") -> bool:
+    """Tell whether a serialized ONNX message refers to tensor data in other files.
+
+    onnxruntime reads such files itself, unverified and, for a graph loaded from
+    memory, relative to the working directory.  This reads just enough of the
+    protobuf encoding to find them, so that the ``onnx`` package is not needed.
+    """
+    children = _ONNX_CHILDREN.get(kind, {})
+    pos = start
+    while pos < end:
+        if kind == "attribute":
+            run = _NUMBER_RUN.match(data, pos, end)
+            if run:
+                pos = run.end()
+                continue
+        tag, pos = _read_varint(data, pos)
+        number, wire_type = tag >> 3, tag & 7
+        if number == 0:
+            raise ValueError("invalid protobuf field")
+        if wire_type == 0:
+            value, pos = _read_varint(data, pos)
+            size = 0
+        elif wire_type == 2:
+            size, pos = _read_varint(data, pos)
+            value = size
+        elif wire_type in (1, 5):
+            size, value = (8 if wire_type == 1 else 4), 1
+        else:
+            raise ValueError(f"unexpected protobuf wire type {wire_type}")
+        if pos + size > end:
+            raise ValueError("truncated protobuf message")
+        if kind == "tensor" and number in _TENSOR_EXTERNAL_FIELDS and value:
+            return True
+        if wire_type == 2 and number in children:
+            if _uses_external_data(data, pos, pos + size, children[number]):
+                return True
+        pos += size
+    return False
 
 
 # ── Inference ────────────────────────────────────────────────────────────────
@@ -355,7 +451,7 @@ class OnnxBundle:
     def __init__(
         self, model_dir: Union[str, Path], device: str = "cpu", num_threads: int = 4
     ) -> None:
-        if device not in ("cpu", "cuda"):
+        if device not in _PROVIDERS:
             raise ConfigError(f"--device must be 'cpu' or 'cuda', got '{device}'")
         if num_threads <= 0:
             raise ConfigError(f"--threads must be > 0, got {num_threads}")
@@ -366,33 +462,52 @@ class OnnxBundle:
 
     def _create_session(self, device: str, num_threads: int):
         ort = _require_onnxruntime()
-        providers = ["CPUExecutionProvider"]
-        if device == "cuda":
-            providers.insert(0, "CUDAExecutionProvider")
-            if "CUDAExecutionProvider" not in ort.get_available_providers():
-                raise ConfigError(
-                    "--device cuda requested but onnxruntime has no "
-                    "CUDAExecutionProvider. Install onnxruntime-gpu or use --device cpu."
-                )
+        provider = _PROVIDERS[device]
+        if provider not in ort.get_available_providers():
+            raise ConfigError(
+                f"--device {device} requested but onnxruntime has no "
+                f"{provider}. Install onnxruntime-gpu or use --device cpu."
+            )
         spec = self.spec
-        # Loading the verified bytes (not the path) guarantees that what runs is
-        # what was checksummed.
+        # Loading the verified bytes (not the path), and only if they are the whole
+        # model, guarantees that what runs is what was checksummed.
         model = _read_verified(spec.model_path, spec.model_path.name, spec.model_sha256)
+        try:
+            external = _uses_external_data(model, 0, len(model))
+        except (ValueError, IndexError, RecursionError) as exc:
+            raise ConfigError(
+                f"'{spec.model_path.name}' is not a valid ONNX file: {exc}"
+            ) from exc
+        if external:
+            raise ConfigError(
+                f"Unsupported bundle: '{spec.model_path.name}' keeps weights in other "
+                "files, which are not verified. Export the model as a single file."
+            )
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = num_threads
+        hint = ""
+        if device != "cpu":
+            # Otherwise onnxruntime quietly runs on the CPU whatever the provider
+            # does not implement, which is most of a scikit-learn model.
+            opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            hint = f" The whole graph must run on {provider}; if it cannot, use --device cpu."
         try:
-            session = ort.InferenceSession(model, sess_options=opts, providers=providers)
+            # By default a provider failure, now or in run(), prints to stdout and
+            # continues on the CPU.  Older versions ignore enable_fallback here and
+            # need disable_fallback() for run().
+            session = ort.InferenceSession(
+                model, sess_options=opts, providers=[provider], enable_fallback=0
+            )
+            session.disable_fallback()
         except Exception as exc:  # noqa: BLE001 - onnxruntime has no common base class
             raise ConfigError(
                 f"onnxruntime {ort.__version__} could not load the bundle's graph "
-                f"(declared opset: {spec.manifest['onnx'].get('opset', 'unknown')}): {exc}"
+                f"(declared opset: {spec.manifest['onnx'].get('opset', 'unknown')}): {exc}{hint}"
             ) from exc
         # A listed provider can still fail to initialise, and onnxruntime then
         # continues on the CPU without raising.
-        if session.get_providers()[0] != providers[0]:
-            raise ConfigError(
-                f"onnxruntime could not start {providers[0]}. Use --device cpu."
-            )
+        if session.get_providers()[0] != provider:
+            raise ConfigError(f"onnxruntime could not start {provider}. Use --device cpu.")
         return session
 
     def _check_graph(self) -> None:
@@ -443,29 +558,40 @@ class OnnxBundle:
         """Order ``rows`` by the schema and convert them to the graph's dtype."""
         spec = self.spec
         names = [str(c) for c in columns]
-        if len(set(names)) != len(names):
-            dupes = sorted({n for n in names if names.count(n) > 1})
-            raise ConfigError(f"Duplicate feature columns: {', '.join(dupes[:5])}")
-        try:
-            data = np.asarray(rows, dtype=np.float64)
-        except (TypeError, ValueError) as exc:
-            raise ConfigError(f"Features must be a numeric 2-D table: {exc}") from exc
-        if data.ndim == 1:
-            data = data[np.newaxis, :]
-        if data.ndim != 2 or data.shape[1] != len(names):
+        # Unused columns may hold anything, so nothing is converted or checked
+        # before the model's own columns are selected.
+        table = rows if isinstance(rows, np.ndarray) else np.asarray(rows, dtype=object)
+        if table.ndim == 1:
+            table = table[np.newaxis, :]
+        if table.ndim != 2 or table.shape[1] != len(names):
             raise ConfigError(
-                f"Features have shape {data.shape} but {len(names)} column names were given"
+                f"Features have shape {table.shape} but {len(names)} column names were given"
             )
-        if data.shape[0] == 0:
+        if table.shape[0] == 0:
             raise ConfigError("No feature rows to predict")
-        index = {name: i for i, name in enumerate(names)}
+        index: dict[str, int] = {}
+        dupes = set()
+        wanted = set(spec.columns)
+        for i, name in enumerate(names):
+            if name in wanted and index.setdefault(name, i) != i:
+                dupes.add(name)
+        if dupes:
+            raise ConfigError(f"Duplicate feature columns: {', '.join(sorted(dupes)[:5])}")
         missing = [c for c in spec.columns if c not in index]
         if missing:
             raise ConfigError(
                 f"{len(missing)} of {len(spec.columns)} required features are missing: "
                 f"{', '.join(missing[:5])}{' …' if len(missing) > 5 else ''}"
             )
-        data = data[:, [index[c] for c in spec.columns]]
+        table = table[:, [index[c] for c in spec.columns]]
+        try:
+            if table.dtype.kind in "OSU" and any(
+                isinstance(v, (str, bytes)) for v in table.flat
+            ):
+                raise ValueError("the table contains text")
+            data = table.astype(np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"Features must be numeric: {exc}") from exc
         with np.errstate(over="ignore"):
             data = data.astype(spec.input_dtype)
         # Checked after the cast: a finite float64 can overflow float32.
@@ -482,8 +608,9 @@ class OnnxBundle:
         """Predict one row (1-D) or a batch (2-D) of named features.
 
         ``columns`` names the features in ``rows``.  They may be in any order
-        and may include extra features, which are ignored; a missing one raises
-        :class:`ConfigError`.
+        and may include extra columns of any type, which are ignored; a missing
+        one raises :class:`ConfigError`.  Regression values are on the original
+        scale of the target: ``target_divide_by`` is already undone.
         """
         data = self._prepare(rows, columns)
         step = self.spec.batch_size or _BATCH_ROWS
@@ -536,18 +663,26 @@ class OnnxBundle:
     def _build_result(self, by_role: dict[str, np.ndarray]) -> PredictionResult:
         spec = self.spec
         if spec.prediction_source == "value":
-            return PredictionResult([float(v) for v in by_role["value"]])
-        if spec.prediction_source == "argmax":
-            role = next(o.role for o in spec.outputs if o.name == spec.prediction_output)
-            labels = [spec.class_labels[i] for i in by_role[role].argmax(axis=1)]
-        else:
+            values = [float(v) * spec.target_factor for v in by_role["value"]]
+            if not all(map(math.isfinite, values)):
+                raise ConfigError("Predictions overflow when multiplied by target_divide_by")
+            return PredictionResult(values)
+        # Checked even if the prediction does not use this output: an unknown id
+        # means that "classes" does not describe this graph.
+        by_label = None
+        if "label" in by_role:
             to_label = dict(zip(spec.class_ids, spec.class_labels))
             try:
-                labels = [to_label[i] for i in by_role["label"].tolist()]
+                by_label = [to_label[i] for i in by_role["label"].tolist()]
             except KeyError as exc:
                 raise ConfigError(
                     f"The model predicted class id {exc}, which the manifest does not declare"
                 ) from exc
+        if spec.prediction_source == "argmax":
+            role = next(o.role for o in spec.outputs if o.name == spec.prediction_output)
+            labels = [spec.class_labels[i] for i in by_role[role].argmax(axis=1)]
+        else:
+            labels = by_label
         return PredictionResult(
             labels, spec.class_labels, by_role.get("probabilities"), by_role.get("scores")
         )
@@ -555,4 +690,6 @@ class OnnxBundle:
 
 def parse_number(text: str) -> float:
     """Parse one table cell; an empty cell is NaN (a missing value)."""
+    if "_" in text:      # float() would read the typo "1_5" as 15
+        raise ValueError(f"not a number: {text!r}")
     return float(text) if text.strip() else math.nan

@@ -20,7 +20,6 @@ stderr so that stdout carries only JSON when ``--output`` is omitted.
 import argparse
 import csv
 import json
-import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,7 +29,7 @@ from rich.markup import escape
 from . import ConfigError, SherpaError
 from .bundle import OnnxBundle, parse_number
 from .config import PredictConfig
-from .utils import run_cli as _run_cli, write_text_atomic
+from .utils import run_cli as _run_cli, write_stdout, write_text_atomic
 
 SCHEMA_VERSION = 1
 _ID_COLUMNS = ("file", "start", "end")
@@ -83,11 +82,20 @@ def read_features(
         raise ConfigError(f"Feature file not found: {path}")
     try:
         with p.open(encoding="utf-8-sig", newline="") as f:
-            reader = csv.reader(f)
+            # strict: otherwise an unclosed quote swallows all following rows.
+            reader = csv.reader(f, strict=True)
             header = next(reader, [])
-            table = [(reader.line_num, row) for row in reader if row]
+            table = [(reader.line_num, row) for row in reader]
     except (OSError, UnicodeDecodeError, csv.Error) as exc:
         raise ConfigError(f"Could not read features '{path}': {exc}") from exc
+    if len(header) == 1:
+        blank = next((line for line, row in table if not row), None)
+        if blank is not None:
+            raise ConfigError(
+                f"{path}, line {blank}: blank line in a file with one column. Write "
+                'a missing value as "" (two quotes), or delete the line.'
+            )
+    table = [(line, row) for line, row in table if row]
     if not table:
         raise ConfigError(f"Feature file has no data rows: {path}")
 
@@ -172,7 +180,7 @@ def _main_impl() -> None:
             write_text_atomic(Path(args.output), payload)
             _info(f"Wrote {args.output}")
         else:
-            sys.stdout.write(payload)
+            write_stdout(payload)
     except SherpaError as exc:
         _err_console.print(f"[bold red]\\[error][/bold red] {escape(str(exc))}")
         raise

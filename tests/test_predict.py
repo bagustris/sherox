@@ -5,6 +5,7 @@ except execution providers this machine may not have.
 """
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from unittest.mock import MagicMock, patch
@@ -13,8 +14,13 @@ import numpy as np
 import pytest
 
 from sherox import ConfigError, ModelNotFoundError
-from sherox.bundle import OnnxBundle, load_spec
-from sherox.predict import main
+from sherox.bundle import (
+    _ONNX_CHILDREN,
+    _TENSOR_EXTERNAL_FIELDS,
+    OnnxBundle,
+    load_spec,
+)
+from sherox.predict import main, read_features
 
 pytest.importorskip("onnxruntime")
 pytest.importorskip("sklearn")
@@ -135,6 +141,12 @@ def edit_manifest(path, change):
     (path / "manifest.json").write_text(json.dumps(manifest))
 
 
+def replace_model(path, data):
+    (path / "model.onnx").write_bytes(data)
+    edit_manifest(path, lambda m: m["checksums"].update(
+        {"model.onnx": _sha(path / "model.onnx")}))
+
+
 def native_labels(model, x):
     names = dict(CLASSES)
     return [names[int(c)] for c in model.classes_[model.predict_proba(x).argmax(axis=1)]]
@@ -246,6 +258,95 @@ class TestParity:
         )
 
 
+class TestTargetScale:
+    def test_target_divide_by_is_undone(self, reg_dir, regressor):
+        edit_manifest(reg_dir, lambda m: m.update(target_divide_by=100.0))
+        result = OnnxBundle(reg_dir).predict(X_TEST, COLUMNS)
+        np.testing.assert_allclose(
+            result.predictions, regressor.predict(X_TEST) * 100, atol=1e-2)
+
+    @pytest.mark.parametrize("factor", [0, True, "100", None, float("nan"), float("inf")])
+    def test_invalid_factor(self, reg_dir, factor):
+        edit_manifest(reg_dir, lambda m: m.update(target_divide_by=factor))
+        with pytest.raises(ConfigError, match="target_divide_by"):
+            load_spec(reg_dir)
+
+    def test_overflow(self, reg_dir):
+        edit_manifest(reg_dir, lambda m: m.update(target_divide_by=1.7e308))
+        with pytest.raises(ConfigError, match="overflow"):
+            OnnxBundle(reg_dir).predict(X_TEST, COLUMNS)
+
+
+class TestExternalData:
+    """Weights in other files are unverified, so such graphs are refused."""
+
+    @staticmethod
+    def model(where):
+        import onnx
+        from onnx import TensorProto, helper
+
+        weight = onnx.numpy_helper.from_array(np.ones((4, 1), dtype=np.float32), "w")
+        weight.data_location = TensorProto.EXTERNAL
+        weight.ClearField("raw_data")
+        weight.external_data.add(key="location", value="w.bin")
+        constant = helper.make_node("Constant", [], ["c"], value=weight)
+        graph = helper.make_graph([], "g", [], [])
+        if where == "initializer":
+            graph.initializer.append(weight)
+        elif where == "constant node":
+            graph.node.append(constant)
+        elif where == "sparse initializer":
+            graph.sparse_initializer.add().values.CopyFrom(weight)
+        elif where == "subgraph":
+            inner = helper.make_graph([constant], "inner", [], [])
+            # the numbers in front must not hide what follows them
+            graph.node.append(helper.make_node("If", ["x"], ["y"], then_branch=inner))
+            graph.node[0].attribute[0].floats.extend([1.5] * 1000)
+            graph.node[0].attribute[0].ints.extend([-1, 0, 300] * 1000)
+        model = helper.make_model(graph)
+        if where == "function":
+            model.functions.add().node.append(constant)
+        return model
+
+    @pytest.mark.parametrize("where", [
+        "initializer", "constant node", "sparse initializer", "subgraph", "function",
+    ])
+    def test_refused(self, reg_dir, where):
+        replace_model(reg_dir, self.model(where).SerializeToString())
+        with pytest.raises(ConfigError, match="keeps weights in other files"):
+            OnnxBundle(reg_dir)
+
+    def test_field_numbers_match_the_onnx_format(self):
+        """The scanner must follow every path from a model to a tensor."""
+        import onnx
+
+        kinds = {
+            "ModelProto": "model", "TrainingInfoProto": "training", "NodeProto": "node",
+            "FunctionProto": "function", "GraphProto": "graph", "TensorProto": "tensor",
+            "AttributeProto": "attribute", "SparseTensorProto": "sparse",
+        }
+        for name, kind in kinds.items():
+            fields = getattr(onnx, name).DESCRIPTOR.fields
+            expected = {
+                f.number: kinds[f.message_type.name] for f in fields
+                if f.message_type is not None and f.message_type.name in kinds
+            }
+            assert _ONNX_CHILDREN.get(kind, {}) == expected, name
+        tensor = onnx.TensorProto.DESCRIPTOR.fields_by_name
+        assert set(_TENSOR_EXTERNAL_FIELDS) == {
+            tensor["external_data"].number, tensor["data_location"].number}
+        attribute = onnx.AttributeProto.DESCRIPTOR.fields_by_name
+        assert (attribute["floats"].number, attribute["ints"].number) == (7, 8)
+
+    @pytest.mark.parametrize("data", [
+        b"\x3a", b"\x3a\x05ab", b"\x3a" + b"\xff" * 20, b"\x00\x00", b"\x0b",
+    ])
+    def test_malformed_file(self, reg_dir, data):
+        replace_model(reg_dir, data)
+        with pytest.raises(ConfigError, match="not a valid ONNX file"):
+            OnnxBundle(reg_dir)
+
+
 class TestFeatures:
     def test_reordered_and_extra_columns(self, clf_dir):
         bundle = OnnxBundle(clf_dir)
@@ -266,6 +367,15 @@ class TestFeatures:
     def test_rejected(self, clf_dir, rows, columns, message):
         with pytest.raises(ConfigError, match=message):
             OnnxBundle(clf_dir).predict(rows, columns)
+
+    def test_unused_columns_may_hold_anything(self, clf_dir):
+        bundle = OnnxBundle(clf_dir)
+        rows = [["a.wav", *row, None, "x"] for row in X_TEST.tolist()]
+        result = bundle.predict(rows, ["file", *COLUMNS, "note", "note"])
+        expected = bundle.predict(X_TEST, COLUMNS)
+        np.testing.assert_array_equal(result.probabilities, expected.probabilities)
+        single = bundle.predict(rows[0], ["file", *COLUMNS, "note", "note"])
+        assert single.predictions == expected.predictions[:1]
 
     def test_nan_rejected_unless_graph_handles_it(self, clf_dir):
         edit_manifest(clf_dir, lambda m: m["preprocessing"].update(nan="reject"))
@@ -300,6 +410,11 @@ class TestManifest:
         (lambda m: m["classes"][0].update(id=5), "must be unique"),
         (lambda m: m["onnx"]["input"].update(shape=[None, 5]), "does not match"),
         (lambda m: m["onnx"]["input"].update(shape=[8, 4]), "fixed batch size 8"),
+        (lambda m: m["onnx"]["input"].update(shape=[1.0, 4]), "fixed batch size 1.0"),
+        (lambda m: m["onnx"]["input"].update(shape=[True, 4]), "fixed batch size True"),
+        (lambda m: m["onnx"]["input"].update(shape=[None, 4.0]), "does not match"),
+        (lambda m: m.update(features="standard"), "'features' .* must be of type dict"),
+        (lambda m: m.update(features=["standard"]), "'features' .* must be of type dict"),
         (lambda m: m["onnx"]["input"].update(shape=[1, 4]), "Graph input shape"),
         (lambda m: m["onnx"]["input"].update(name="x"), "Graph inputs"),
         (lambda m: m["onnx"]["input"].update(dtype="float64"), "Graph input is"),
@@ -324,10 +439,11 @@ class TestManifest:
             bundle_version="2.7", tolerance={"atol": 1e-4}))
         assert OnnxBundle(clf_dir).predict(X_TEST, COLUMNS).predictions
 
-    def test_undeclared_class_id(self, clf_dir):
+    @pytest.mark.parametrize("prediction", [BY_LABEL, ARGMAX])
+    def test_undeclared_class_id(self, clf_dir, prediction):
         def change(m):
             m["classes"][0]["id"] = 77
-            m["prediction"] = BY_LABEL
+            m["prediction"] = prediction
         edit_manifest(clf_dir, change)
         with pytest.raises(ConfigError, match="class id 2"):
             OnnxBundle(clf_dir).predict(X_TEST, COLUMNS)
@@ -358,6 +474,15 @@ class TestManifest:
         model = clf_dir / "model.onnx"
         model.write_bytes(b"not a model")
         edit_manifest(clf_dir, lambda m: m["checksums"].update({"model.onnx": _sha(model)}))
+        with pytest.raises(ConfigError, match="not a valid ONNX file"):
+            OnnxBundle(clf_dir)
+
+    def test_graph_that_onnxruntime_refuses(self, clf_dir):
+        import onnx
+
+        model = onnx.load(clf_dir / "model.onnx")
+        model.graph.node[0].op_type = "NoSuchOperator"
+        replace_model(clf_dir, model.SerializeToString())
         with pytest.raises(ConfigError, match="could not load the bundle's graph"):
             OnnxBundle(clf_dir)
 
@@ -391,6 +516,36 @@ class TestProvider:
             pytest.raises(ConfigError, match="could not start CUDAExecutionProvider"),
         ):
             OnnxBundle(clf_dir, device="cuda")
+
+    def test_model_the_provider_cannot_run_is_not_moved_to_the_cpu(self, clf_dir):
+        """Uses a real provider that takes no nodes, as CUDA does for tree models."""
+        import onnxruntime
+
+        provider = "AzureExecutionProvider"
+        if provider not in onnxruntime.get_available_providers():
+            pytest.skip(f"onnxruntime without {provider}")
+        with patch.dict("sherox.bundle._PROVIDERS", cuda=provider):
+            with pytest.raises(ConfigError, match="whole graph must run on Azure"):
+                OnnxBundle(clf_dir, device="cuda")
+
+    def test_provider_failure_during_run_is_not_moved_to_the_cpu(self, clf_dir, capsys):
+        from onnxruntime.capi.onnxruntime_pybind11_state import EPFail
+
+        class Failing:
+            def __init__(self, session):
+                self._real = session
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def run(self, *args, **kwargs):
+                raise EPFail("out of memory")
+
+        bundle = OnnxBundle(clf_dir)
+        bundle._session._sess = Failing(bundle._session._sess)
+        with pytest.raises(ConfigError, match="out of memory"):
+            bundle.predict(X_TEST, COLUMNS)
+        assert capsys.readouterr().out == ""
 
     def test_missing_onnxruntime(self, clf_dir):
         with patch.dict(sys.modules, {"onnxruntime": None}):
@@ -466,6 +621,8 @@ class TestCli:
         ("f0,f0,loudness,jitter,hnr\n1,1,2,3,4\n", "Duplicate feature columns"),
         ("f0,loudness,jitter,hnr\n", "no data rows"),
         ("", "no data rows"),
+        ("f0,loudness,jitter,hnr\n1,2,3,1_5\n", "'1_5' in column 'hnr' is not a number"),
+        ('f0,loudness,jitter,hnr,note\n1,2,3,4,"loud\n1,2,3,4,ok\n', "unexpected end of data"),
     ])
     def test_bad_csv_keeps_existing_output(
         self, clf_dir, tmp_path, monkeypatch, capsys, content, message
@@ -479,6 +636,29 @@ class TestCli:
         assert exc.value.code == 1
         assert message in " ".join(capsys.readouterr().err.split())
         assert out.read_text() == "old"
+
+
+class TestSingleColumn:
+    def test_blank_line_is_an_error(self, tmp_path):
+        path = tmp_path / "f.csv"
+        path.write_text("f0\n1\n\n3\n")
+        with pytest.raises(ConfigError, match="line 3: blank line"):
+            read_features(str(path), ("f0",))
+
+    def test_quoted_empty_cell_is_a_missing_value(self, tmp_path):
+        path = tmp_path / "f.csv"
+        path.write_text('f0\n1\n""\n3\n')
+        rows = read_features(str(path), ("f0",))[1]
+        np.testing.assert_array_equal(rows, [[1], [np.nan], [3]])
+
+
+def test_json_is_utf8_whatever_the_locale(clf_dir, tmp_path):
+    path = write_csv(tmp_path / "f.csv", [["日本.wav", 500, 5, 0.05, 50]], ["file", *COLUMNS])
+    done = subprocess.run(
+        [sys.executable, "-m", "sherox.predict", "--model-dir", clf_dir, "--features", path],
+        capture_output=True, check=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+    )
+    assert json.loads(done.stdout.decode("utf-8"))["predictions"][0]["file"] == "日本.wav"
 
 
 def test_inference_does_not_import_training_frameworks(clf_dir):

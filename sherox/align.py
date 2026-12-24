@@ -23,7 +23,6 @@ stdout carries only JSON when ``--output`` is omitted.
 """
 import argparse
 import json
-import sys
 import unicodedata
 from pathlib import Path
 from typing import Optional
@@ -36,7 +35,7 @@ from . import AlignmentError, AudioError, ConfigError, SherpaError
 from .alignment import AlignmentResult, available_backends, get_backend, split_words
 from .alignment import japanese
 from .audio import read_wav
-from .utils import run_cli as _run_cli, write_text_atomic
+from .utils import run_cli as _run_cli, write_stdout, write_text_atomic
 
 _SAMPLE_RATE = 16000
 # No markup: messages contain transcript words and "sherox[align]".
@@ -180,7 +179,7 @@ def _main_impl() -> None:
             out = write_text_atomic(Path(args.output), payload + "\n")
             _info(f"Wrote {out}")
         else:
-            sys.stdout.write(payload + "\n")
+            write_stdout(payload + "\n")
     except SherpaError as exc:
         _log("error", "red", str(exc))
         raise

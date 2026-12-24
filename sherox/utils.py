@@ -1,7 +1,8 @@
 """Shared utilities for the sherox package."""
 import os
+import secrets
+import stat
 import sys
-import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -121,27 +122,51 @@ def download_file(url: str, dest: Path | str, *, to_stderr: bool = False) -> Non
 
 
 def write_text_atomic(out: Path, text: str) -> Path:
-    """Write ``text`` to ``out`` atomically.
+    """Write ``text`` to ``out`` as UTF-8, atomically.
 
-    Writes to a temp file in the same directory and renames it into place, so a
-    failure never truncates an existing file or leaves partial output.
-    Filesystem errors surface as a ``ConfigError`` naming the path.
+    Writes to a temp file next to the target and renames it into place, so a
+    failure never truncates an existing file or leaves partial output.  An
+    existing file keeps its permissions, a symlink keeps pointing to its (now
+    updated) target, and devices and pipes such as ``/dev/stdout`` are written
+    directly.  Failures surface as a ``ConfigError`` naming the path.
     """
-    tmp_name = None
+    tmp = None
     try:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=out.parent, prefix=f".{out.name}.",
-            suffix=".tmp", delete=False,
-        ) as f:
-            tmp_name = f.name
-            f.write(text)
-        os.replace(tmp_name, out)
-    except OSError as exc:
-        if tmp_name:
-            Path(tmp_name).unlink(missing_ok=True)
+        data = text.encode("utf-8")
+        target = Path(os.path.realpath(out))
+        if out.exists() and not target.is_file():
+            with out.open("wb") as f:
+                f.write(data)
+            return out
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+        with tmp.open("xb") as f:      # a new file gets the permissions of the umask
+            if target.exists():
+                os.chmod(tmp, stat.S_IMODE(target.stat().st_mode))
+            f.write(data)
+        os.replace(tmp, target)
+        tmp = None
+    except (OSError, UnicodeError) as exc:
         raise ConfigError(f"Could not write output '{out}': {exc}") from exc
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return out
+
+
+def write_stdout(text: str) -> None:
+    """Write ``text`` to stdout as UTF-8, whatever the locale's encoding is."""
+    try:
+        data = text.encode("utf-8")
+    except UnicodeError as exc:
+        raise ConfigError(f"Could not write output: {exc}") from exc
+    sys.stdout.flush()
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:                 # replaced by a text-only stream
+        sys.stdout.write(text)
+    else:
+        buffer.write(data)
+    sys.stdout.flush()
 
 
 def run_cli(impl: Callable[[], None]) -> None:

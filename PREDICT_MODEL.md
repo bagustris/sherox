@@ -35,6 +35,9 @@ A UTF-8 CSV with a header and one row per sample.
 - Other columns are ignored with a warning.
 - An empty cell is a missing value (NaN). NaN is accepted only if the bundle
   declares that its graph handles it. Infinite values are always rejected.
+- Blank lines are skipped, except in a file with a single column, where they are
+  an error because they could be missing values. Write those as `""`.
+- Malformed rows, unclosed quotes and numbers such as `1_5` are errors.
 
 ## Output
 
@@ -61,7 +64,11 @@ A UTF-8 CSV with a header and one row per sample.
 
 `probabilities` is present only if the bundle declares a probability output.
 Models with only decision values report them as `scores`. For regression,
-`prediction` is a number and `classes` is empty.
+`prediction` is a number on the original scale of the target (see
+`target_divide_by`) and `classes` is empty.
+
+The JSON is always UTF-8. `--output` keeps the permissions of an existing file and
+follows symlinks.
 
 ## Python API
 
@@ -69,7 +76,8 @@ Models with only decision values report them as `scores`. For regression,
 from sherox.bundle import OnnxBundle
 
 bundle = OnnxBundle("./bundle")                 # device="cpu", num_threads=4
-result = bundle.predict(rows, columns=names)    # rows: 1-D sample or 2-D batch
+result = bundle.predict(rows, columns=names)    # rows: 1-D sample or 2-D batch;
+                                                # unused columns are ignored
 result.predictions                              # labels (str) or values (float)
 result.probabilities                            # (rows, classes) array or None
 result.classes                                  # column order of the array
@@ -87,7 +95,7 @@ but any tool can write it.
 bundle/
   manifest.json
   feature_schema.json     # {"columns": ["f1", "f2"], "num_features": 2}
-  model.onnx              # one self-contained file, no external data
+  model.onnx              # one self-contained file; external data is refused
 ```
 
 ```json
@@ -125,6 +133,7 @@ bundle/
 | `classes` | Classification only: class ids (all integers or all strings) and labels, **in probability column order**. |
 | `onnx.input` | Name, `float32` or `float64`, and shape `[null, features]`. A batch size of `1` is also accepted. |
 | `onnx.outputs[]` | `role` is `label`, `probabilities`, `scores` or `value` (regression). `kind` is `tensor` or `zipmap` (a list of class-id-to-value maps; `probabilities` and `scores` only). `dtype` is the element or map value type. |
+| `target_divide_by` | Regression only, optional: the target was divided by this number for training. `sherox` multiplies the output by it, so predictions are on the original scale. Must be finite and not zero. |
 | `prediction` | How the prediction is derived. `label`: decode that output's class id. `argmax`: largest column of a `probabilities` or `scores` output. `value`: regression. Exporters should choose the rule the original model uses; for some models (e.g. SVC with probabilities) `label` and `argmax` can disagree. `argmax` over `scores` needs scores that are higher for more likely classes; skl2onnx breaks this for a two-class `SVC` without probabilities (the columns are sign-flipped), so use `label` there. |
 | `preprocessing.input_stage` | `raw`: pass features as extracted. `transformed`: the caller must already have applied the training-time preprocessing; `sherox.predict` warns. |
 | `preprocessing.embedded` | Fitted transforms inside the graph, in order. If `features.scale` is set and the stage is `raw`, that scaler must be listed. |
@@ -137,6 +146,10 @@ the graph against), `onnx.ir_version`, `onnx.exporter`, `onnx.outputs[].shape`
 and `artifacts.inference_config`. `features` describes how the features were
 extracted; if it has `omitted_settings`, the extraction cannot be reproduced from
 the bundle, so future audio input must refuse such a bundle.
+
+If a `label` output is declared, its class ids are checked against `classes` even
+when the prediction comes from `argmax`. Declaring it lets `sherox` detect a wrong
+`classes` list.
 
 The declared input and outputs are compared with the
 real graph, so a manifest that does not match its model fails at load time.
@@ -179,5 +192,7 @@ several training samples are exactly equally far away, e.g. duplicates.
 - Checksums detect corruption, not tampering: whoever can change the model can
   also change the manifest. ONNX graphs cannot run Python code, but a graph can
   still use a lot of memory or CPU, so load bundles from sources you trust.
-- `--device cuda` needs a CUDA build of `onnxruntime` and fails if it is not
-  available, rather than falling back to the CPU.
+- `--device cuda` needs a CUDA build of `onnxruntime` and never falls back to the
+  CPU: it fails if CUDA is unavailable, if CUDA cannot run every operator of the
+  graph, or if it fails during inference. Expect models converted from
+  scikit-learn or XGBoost to need the CPU. It has not been tested on a real GPU.
