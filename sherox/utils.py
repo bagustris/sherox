@@ -1,5 +1,7 @@
 """Shared utilities for the sherox package."""
+import os
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -8,7 +10,7 @@ from audiokit import safe_tar_members  # noqa: F401  re-exported; shared impl
 from rich.console import Console
 from rich.markup import escape
 
-from . import SherpaError
+from . import ConfigError, SherpaError
 
 _console = Console()
 _err_console = Console(stderr=True)
@@ -116,6 +118,30 @@ def download_file(url: str, dest: Path | str, *, to_stderr: bool = False) -> Non
             f"for {url}. Re-run to resume."
         )
     print(file=out)
+
+
+def write_text_atomic(out: Path, text: str) -> Path:
+    """Write ``text`` to ``out`` atomically.
+
+    Writes to a temp file in the same directory and renames it into place, so a
+    failure never truncates an existing file or leaves partial output.
+    Filesystem errors surface as a ``ConfigError`` naming the path.
+    """
+    tmp_name = None
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=out.parent, prefix=f".{out.name}.",
+            suffix=".tmp", delete=False,
+        ) as f:
+            tmp_name = f.name
+            f.write(text)
+        os.replace(tmp_name, out)
+    except OSError as exc:
+        if tmp_name:
+            Path(tmp_name).unlink(missing_ok=True)
+        raise ConfigError(f"Could not write output '{out}': {exc}") from exc
+    return out
 
 
 def run_cli(impl: Callable[[], None]) -> None:

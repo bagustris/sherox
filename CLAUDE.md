@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 source .venv/bin/activate
 uv pip install -e '.[dev]'        # pytest, pytest-cov, fastapi, httpx, editdistance
-                                  # other extras: server, tts-ja, align, align-ja, wake, denoise, benchmark
+                                  # other extras: server, tts-ja, align, align-ja, predict, wake, denoise, benchmark
 
 pytest                            # whole suite (CPU-only, no models/hardware needed)
 pytest tests/test_asr.py          # one file
@@ -22,7 +22,7 @@ No linter/formatter is configured. `audiokit` (shared resampling + safe tar extr
 
 ## Architecture
 
-sherox is a collection of independent CLIs (one module + one `[project.scripts]` entry each: `asr`, `sid`, `lid`, `segment`, `align`, `tts`, `kws`, `wake`, `server`, `asr_server`, `tts_server`, `models`) built on sherpa-onnx. `sherox/main.py` is only a help/`list-models` dispatcher, not a router to the other CLIs.
+sherox is a collection of independent CLIs (one module + one `[project.scripts]` entry each: `asr`, `sid`, `lid`, `segment`, `align`, `predict`, `tts`, `kws`, `wake`, `server`, `asr_server`, `tts_server`, `models`) built on sherpa-onnx. `sherox/main.py` is only a help/`list-models` dispatcher, not a router to the other CLIs.
 
 **ASR data flow** (the core, spans several files): `asr.py` (arg parsing, validation, model auto-download, `resolve_language_model`) → fills a `Config` → `asr_engine.py` (builds sherpa-onnx `OnlineRecognizer`/`OfflineRecognizer`, VAD, diarization, embedding extractor) → `streaming.py` (decode loops fed by the generators in `audio.py`, rich output).
 - Online mode: `build_recognizer()` → `run_streaming()`. Offline mode (`--offline`): `build_offline_recognizer()` + `build_vad()` → `run_offline_vad_streaming()`; audio accumulates until VAD silence, then is decoded.
@@ -35,9 +35,11 @@ sherox is a collection of independent CLIs (one module + one `[project.scripts]`
 
 **Forced alignment** (`align.py` + `alignment/`): CLI and JSON schema depend only on `alignment/base.py` (`AlignerBackend`, `WordAlignment`, `AlignmentResult`). New backends subclass `AlignerBackend` and are registered in `_BACKENDS` as `"name": "module:Class"`, imported lazily. The `ctc` backend uses `onnxruntime` (extra `[align]`) + NumPy Viterbi, no PyTorch. Default models are per language (`DEFAULT_MODELS`: en, ja); Japanese words are segmented and converted to hiragana in `alignment/japanese.py` (extra `[align-ja]`). They are stored directly in the shared cache dir (not `models/`), downloaded atomically via a temp dir. Unalignable words are kept with `status: "unaligned"` and null timestamps. See `ALIGN_MODEL.md`.
 
+**ONNX bundle prediction** (`predict.py` + `bundle.py`): classification/regression from named feature vectors with a model exported elsewhere (e.g. Nkululeko). `bundle.py` holds the whole bundle contract (`load_spec`) and the importable `OnnxBundle`; it must stay free of Nkululeko/sklearn/PyTorch imports and never unpickle or guess: undeclared or inconsistent metadata is an error. The contract is shared with Nkululeko's exporter, so change it in `PREDICT_MODEL.md` and coordinate. Extra `[predict]`.
+
 **TTS**: English/Indonesian go through sherpa-onnx; Japanese uses the separate `piper-plus` backend (`[tts-ja]` extra).
 
-**Model storage**: models live in `models/<name>/` (gitignored). `model_cache.py` moves downloaded dirs into a shared cache (`~/.cache/sherox/models`, override with `SHEROX_CACHE_DIR`) and leaves a symlink, so sibling projects share one copy. Cache keys include `model_type`. Per-feature model docs: `ASR_MODEL.md`, `TTS_MODEL.md`, `SID_MODEL.md`, `SEGMENT_MODEL.md`, `DIARIZATION_MODEL.md`, `ALIGN_MODEL.md`; `models.py` holds the catalog behind `sherox list-models`.
+**Model storage**: models live in `models/<name>/` (gitignored). `model_cache.py` moves downloaded dirs into a shared cache (`~/.cache/sherox/models`, override with `SHEROX_CACHE_DIR`) and leaves a symlink, so sibling projects share one copy. Cache keys include `model_type`. Per-feature model docs: `ASR_MODEL.md`, `TTS_MODEL.md`, `SID_MODEL.md`, `SEGMENT_MODEL.md`, `DIARIZATION_MODEL.md`, `ALIGN_MODEL.md`, `PREDICT_MODEL.md`; `models.py` holds the catalog behind `sherox list-models`.
 
 `benchmark/` is separate tooling (WER/CER, diarization, Japanese leaderboards) with its own README; tests import from it via a `sys.path` entry in `tests/conftest.py`.
 

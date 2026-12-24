@@ -23,9 +23,7 @@ stdout carries only JSON when ``--output`` is omitted.
 """
 import argparse
 import json
-import os
 import sys
-import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Optional
@@ -38,7 +36,7 @@ from . import AlignmentError, AudioError, ConfigError, SherpaError
 from .alignment import AlignmentResult, available_backends, get_backend, split_words
 from .alignment import japanese
 from .audio import read_wav
-from .utils import run_cli as _run_cli
+from .utils import run_cli as _run_cli, write_text_atomic
 
 _SAMPLE_RATE = 16000
 # No markup: messages contain transcript words and "sherox[align]".
@@ -173,37 +171,13 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
     )
 
 
-def _write_output(out: Path, text: str) -> Path:
-    """Write ``text`` to ``out`` atomically.
-
-    Writes to a temp file in the same directory and renames it into place, so a
-    failure never truncates an existing alignment or leaves partial JSON.
-    Filesystem errors surface as a ``ConfigError`` naming the path.
-    """
-    tmp_name = None
-    try:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=out.parent, prefix=f".{out.name}.",
-            suffix=".tmp", delete=False,
-        ) as f:
-            tmp_name = f.name
-            f.write(text)
-        os.replace(tmp_name, out)
-    except OSError as exc:
-        if tmp_name:
-            Path(tmp_name).unlink(missing_ok=True)
-        raise ConfigError(f"Could not write output '{out}': {exc}") from exc
-    return out
-
-
 def _main_impl() -> None:
     args = parse_args()
     try:
         result = run_alignment(args)
         payload = json.dumps(result.to_dict(), ensure_ascii=False, indent=2)
         if args.output:
-            out = _write_output(Path(args.output), payload + "\n")
+            out = write_text_atomic(Path(args.output), payload + "\n")
             _info(f"Wrote {out}")
         else:
             sys.stdout.write(payload + "\n")

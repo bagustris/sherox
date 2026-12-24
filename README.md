@@ -17,6 +17,7 @@ Supported tasks:
 - Wake-word Detection: `sherox.wake`
 - Speech Segmentation: `sherox.segment`
 - Forced Alignment (word timestamps): `sherox.align`
+- Classification/regression with exported ONNX bundles (e.g. from Nkululeko): `sherox.predict`
 
 ## Features
 
@@ -52,7 +53,7 @@ uv pip install git+https://github.com/bagustris/audiokit
 uv pip install -e .
 ```
 
-> **Note:** This installs all dependencies and registers the `sherox`, `sherox.asr`, `sherox.sid`, `sherox.segment`, `sherox.align`, `sherox.tts`, `sherox.kws`, `sherox.wake`, `sherox.lid`, `sherox.server`, and `sherox.models` CLI commands.
+> **Note:** This installs all dependencies and registers the `sherox`, `sherox.asr`, `sherox.sid`, `sherox.segment`, `sherox.align`, `sherox.predict`, `sherox.tts`, `sherox.kws`, `sherox.wake`, `sherox.lid`, `sherox.server`, and `sherox.models` CLI commands.
 >
 > Japanese TTS uses the `piper-plus` backend rather than `sherpa-onnx`. Install it with:
 > ```bash
@@ -458,6 +459,29 @@ Output (abridged): `{"schema_version": 1, "language": "en", "words": [{"index": 
 Words that cannot be aligned are kept with `"status": "unaligned"` and `null` timestamps.
 See [ALIGN_MODEL.md](ALIGN_MODEL.md) for the JSON schema, backends, supported languages and limitations.
 
+### `sherox.predict`
+
+Classification or regression from feature vectors, using a model that was
+trained and exported elsewhere as an ONNX bundle (e.g. by Nkululeko). The
+training framework is not needed.
+Requires the optional extra: `pip install 'sherox[predict]'`.
+
+```bash
+sherox.predict --model-dir ./bundle --features features.csv \
+               --output predictions.json
+```
+
+```
+--model-dir DIR          ONNX bundle directory (required)
+--features PATH          CSV with a header of feature names (required)
+--output PATH            Write JSON here (default: stdout)
+--device {cpu,cuda}      Inference device; no silent fallback (default: cpu)
+--threads INT            CPU thread count (default: 4)
+```
+
+Input is precomputed features; audio input is not supported yet.
+See [PREDICT_MODEL.md](PREDICT_MODEL.md) for the bundle format, Python API, JSON output and limitations.
+
 ### `sherox.server`
 
 ```
@@ -496,6 +520,8 @@ sherox/
 ├── segment.py     # sherox.segment — VAD-based audio segmentation CLI
 ├── align.py       # sherox.align — word-level forced alignment CLI
 ├── alignment/     # Alignment backend interface + CTC/onnxruntime backend
+├── predict.py     # sherox.predict — ONNX bundle classification/regression CLI
+├── bundle.py      # ONNX bundle validation and inference API
 ├── tts.py         # sherox.tts — Text-to-speech CLI
 ├── wake.py        # sherox.wake — Wake-word detection CLI
 ├── asr_engine.py  # Unified model loading: ASR, VAD, diarization, embeddings
@@ -509,12 +535,14 @@ sherox/
 | `asr.py` | Parses arguments, validates inputs, auto-downloads ASR/VAD/diarization models, dispatches to streaming |
 | `sid.py` | Parses arguments, builds speaker database from reference WAVs, runs mic/WAV identification |
 | `segment.py` | VAD-based segmentation of audio into timestamped speech clips |
+| `predict.py` | Reads feature CSVs, runs an ONNX bundle, writes prediction JSON |
+| `bundle.py` | Validates bundle manifests and graphs; provides the importable `OnnxBundle` |
 | `tts.py` | Text-to-speech synthesis and playback |
 | `wake.py` | Wake-word detection from microphone or WAV using custom `livekit-wakeword` ONNX models |
 | `asr_engine.py` | Builds `OnlineRecognizer`, `OfflineRecognizer`, `VoiceActivityDetector`, `OfflineSpeakerDiarization`, and `SpeakerEmbeddingExtractor` |
 | `streaming.py` | Feeds audio chunks to the recognizer; runs ASR and diarization concurrently; renders colour-coded output via `rich` |
 | `audio.py` | Provides two generators: `mic_stream()` for live capture, `read_wav()` for file input |
-| `config.py` | Holds runtime parameters (`Config`, `SidConfig`, `SegmentConfig`, `TtsConfig`, `WakeConfig`) |
+| `config.py` | Holds runtime parameters (`Config`, `SidConfig`, `SegmentConfig`, `TtsConfig`, `WakeConfig`, `PredictConfig`) |
 
 ## Endpoint Detection (Online Mode)
 

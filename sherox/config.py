@@ -244,3 +244,15 @@ class WakeConfig:
 
     # WAV input path (empty means microphone mode).
     wav: str = ""
+
+
+# ── Predict ───────────────────────────────────────────────────────────────────
+
+@dataclass
+class PredictConfig:
+    """Configuration for ONNX bundle inference (sherox.predict)."""
+
+    model_dir: str = ""     # bundle directory containing manifest.json
+    features: str = ""      # CSV with a header of feature names
+    device: str = "cpu"     # cpu | cuda; no silent fallback
+    num_threads: int = 4
