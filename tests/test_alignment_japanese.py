@@ -1,5 +1,6 @@
 """Tests for Japanese forced alignment (no model; the dictionary is optional)."""
 import json
+import unicodedata
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -45,9 +46,52 @@ class TestWithoutDictionary:
     @pytest.mark.parametrize("n, kana", [
         (0, "ぜろ"), (10, "じゅう"), (300, "さんびゃく"), (608, "ろっぴゃくはち"),
         (3800, "さんぜんはっぴゃく"), (10000, "いちまん"), (20015, "にまんじゅうご"),
+        (3 * 10**9, "さんじゅうおく"), (10**12, "いっちょう"), (10**13, "じゅっちょう"),
+        (9 * 10**12 + 1, "きゅうちょういち"),
     ])
     def test_number_reading(self, n, kana):
         assert japanese.number_reading(n) == kana
+
+    @pytest.mark.parametrize("number, kana", [
+        ("3.14", "さんてんいちよん"), ("12.75", "じゅうにてんななご"), ("0.5", "れいてんご"),
+        ("1.2.3", "いちてんにてんさん"), ("1,500.2", "せんごひゃくてんに"),
+        ("3,000,000,000", "さんじゅうおく"),
+        ("300000000", "さん" + "ぜろ" * 8), ("0120", "ぜろいちにぜろ"),    # codes
+    ])
+    def test_written_number_reading(self, number, kana):
+        assert japanese._written_number_reading(number) == kana
+
+    @pytest.mark.parametrize("number, before, after, kana", [
+        ("15", "月", "日", "じゅうごにち"), ("31", "月", "日", "さんじゅういちにち"),
+        ("20", "", "日", "はつか"), ("14", "", "日間", "じゅうよっかかん"),
+        ("15", "", "日間", "じゅうごにちかん"), ("19", "", "日", "じゅうくにち"),
+        ("1", "月", "日", "ついたち"), ("1", "", "日", "いちにち"), ("03", "月", "日", "みっか"),
+        ("1.5", "", "日", "いちてんごにち"), ("3,000", "", "日", "さんぜんにち"),
+        ("4", "", "月", "しがつ"), ("12", "", "月", "じゅうにがつ"),
+    ])
+    def test_date_reading(self, number, before, after, kana):
+        assert "".join(japanese._date_reading(number, before, after)) == kana
+
+    def test_other_counters_are_not_dates(self):
+        assert japanese._date_reading("3", "", "人") is None
+
+    @pytest.mark.parametrize("text, joined", [
+        ("私は学\n校へ", "私は学校へ"), ("学\n　 校", "学校"), ("「はい」\nと", "「はい」と"),
+        ("はい\n\nいいえ", "はい\n\nいいえ"),              # paragraphs stay apart
+        ("・りんご\n・みかん", "・りんご\n・みかん"),        # and list items
+        ("one\ntwo", "one\ntwo"), ("１０\n２０", "１０\n２０"),
+    ])
+    def test_join_lines(self, text, joined):
+        assert japanese.join_lines(text) == joined
+
+    def test_check_dictionary(self):
+        japanese.check_dictionary(["ラーメン", "ＯＫ", "%"])
+        for word in ("学校", "５人", "𠮟る"):
+            with pytest.raises(ConfigError, match="fugashi"):
+                japanese.check_dictionary(["は", word])
+
+    def test_katakana_can_be_kept(self):
+        assert japanese.readings(["ラーメン", "ﾊﾞｽ"], keep_katakana=True) == ["ラーメン", "バス"]
 
 
 class TestSegmentAndReadingsWithFakeTagger:
@@ -71,16 +115,63 @@ class TestRealDictionary:
         ("「はい」と言った。", ["「はい」と", "言った。"]),
         ("3,300円です", ["3,300", "円です"]),
         ("元気？　はい", ["元気？", "はい"]),
+        # Leading punctuation goes with the next word.
+        ("・りんごを食べる", ["・りんごを", "食べる"]), ("……そうですね", ["……そうですね"]),
+        # Straight quotes open and close by turns, also across spaces.
+        ('彼は"はい"と言った', ["彼は", '"はい"と', "言った"]),
+        ('"はい そう"と', ['"はい', 'そう"と']), ('はい,"いいえ"。', ["はい,", '"いいえ"。']),
+        # Particles follow every closing bracket and %, but not 、 or !
+        ("“はい”と言った", ["“はい”と", "言った"]), ("《本》を", ["《本》を"]),
+        ("〔本〕を", ["〔本〕を"]), ("50%の人が", ["50%の", "人が"]),
+        ("５０％の人が", ["５０％の", "人が"]), ("はい!と", ["はい!", "と"]),
+        # Wide digits are numbers too.
+        ("体温は３６．５度です", ["体温は", "３６．５", "度です"]),
+        ("でした．次", ["でした．", "次"]),
+        ("𠮷野家で𠮟る", ["𠮷野", "家で", "𠮟る"]),
     ])
     def test_segment(self, real_dictionary, text, words):
         assert japanese.segment(text) == words
 
+    @pytest.mark.parametrize("text, words", [
+        ("データを送る", ["データを", "送る"]), ("学校が", ["学校が"]),
+    ])
+    def test_segment_decomposed_text(self, real_dictionary, text, words):
+        decomposed = unicodedata.normalize("NFD", text)
+        assert decomposed != text
+        assert japanese.segment(decomposed) == words
+        assert japanese.readings([decomposed]) == japanese.readings([text])
+
     @pytest.mark.parametrize("word, kana", [
         ("今日は", "きょうは"), ("お母さんは", "おかあさんは"), ("兄さん", "にいさん"),
         ("3人", "さんにん"), ("3,300円", "さんぜんさんびゃくえん"), ("学校へ", "がっこうへ"),
+        # Family words: only the ones that change before さん.
+        ("叔父さん", "おじさん"), ("叔母さん", "おばさん"), ("親父さん", "おやじさん"),
+        ("神父さん", "しんぷさん"), ("父母様", "ふぼさま"), ("お祖父さん", "おじいさん"),
+        ("お祖母ちゃん", "おばあちゃん"), ("お義父さん", "おとうさん"), ("義父さん", "ぎふさん"),
+        ("今日母さんが", "きょうかあさんが"),
+        # Dates
+        ("12月15日", "じゅうにがつじゅうごにち"), ("4月1日", "しがつついたち"),
+        ("四月", "しがつ"), ("20日", "はつか"), ("2日目", "ふつかめ"), ("3ヶ月", "さんかげつ"),
+        # Numbers
+        ("3.14です", "さんてんいちよんです"), ("３．１４", "さんてんいちよん"),
+        ("3,000,000,000円", "さんじゅうおくえん"),
+        # Letters and symbols
+        ("５０％です", "ごじゅうぱーせんとです"), ("50%", "ごじゅうぱーせんと"),
+        ("２５℃", "にじゅうごど"), ("Ⅲと", "さんと"), ("ＮＨＫの", "えぬえいちけーの"),
+        ("NHKの", "えぬえいちけーの"),
+        # Variant kanji
+        ("𠮟る", "しかる"), ("𠮷野", "よしの"), ("髙橋", "たかはし"),
     ])
     def test_readings(self, real_dictionary, word, kana):
         assert japanese.readings([word]) == [kana]
+
+    def test_date_and_unit_in_separate_words(self, real_dictionary):
+        assert japanese.readings(["3", "日間"]) == ["みっ", "かかん"]
+        assert japanese.readings(["第2", "日曜"]) == ["だいに", "にちよう"]
+
+    def test_keep_katakana_still_reads_kanji(self, real_dictionary):
+        assert japanese.readings(["学校で", "ラーメンを"], keep_katakana=True) == [
+            "がっこうで", "ラーメンを"]
 
     def test_one_reading_per_word(self, real_dictionary):
         words = ["私は", "", "YouTubeを", "%", "見ます。"]
@@ -109,12 +200,19 @@ class TestBackend:
         be = self._be(tmp_path)
         with patch.object(japanese, "readings") as readings:
             be.align(np.zeros(1600, np.float32), 16000, ["は"], "en")
-            be.hiragana_only = False
+            be.kana_only = False
             be.align(np.zeros(1600, np.float32), 16000, ["は"], "ja")
         readings.assert_not_called()
 
-    def test_kanji_vocabulary_is_not_hiragana_only(self, tmp_path):
-        assert self._be(tmp_path, {**HIRAGANA_VOCAB, "私": 8}).hiragana_only is False
+    def test_kanji_vocabulary_is_not_kana_only(self, tmp_path):
+        assert self._be(tmp_path, {**HIRAGANA_VOCAB, "私": 8}).kana_only is False
+
+    def test_katakana_is_kept_only_if_the_model_emits_it(self, tmp_path):
+        be = self._be(tmp_path)
+        assert be._spoken_forms(["アー"], "ja") == ["あー"]
+        (tmp_path / "both").mkdir()
+        both = self._be(tmp_path / "both", {**HIRAGANA_VOCAB, "ア": 8})
+        assert both._spoken_forms(["アー"], "ja") == ["アー"]
 
     def test_default_model_follows_the_language(self, tmp_path, monkeypatch):
         monkeypatch.setenv("SHEROX_CACHE_DIR", str(tmp_path))
@@ -135,15 +233,15 @@ class TestBackend:
 
 
 class TestCli:
-    def _words(self, tmp_path, *extra):
+    def _words(self, tmp_path, *extra, text="わたしは いきます\n"):
         wav, txt = tmp_path / "a.wav", tmp_path / "t.txt"
         _write_wav(wav)
-        txt.write_text("私は 行きます\n", encoding="utf-8")
+        txt.write_text(text, encoding="utf-8")
         argv = ["sherox.align", "--wav", str(wav), "--transcript", str(txt),
                 "--output", str(tmp_path / "o.json"), *extra]
         with patch("sys.argv", argv), \
                 patch.object(align_module, "get_backend", lambda n, **kw: FakeBackend(**kw)), \
-                patch.object(japanese, "segment", return_value=["SEG"]):
+                patch.object(japanese, "segment", return_value=["SEG"]) as self.segment:
             align_module.main()
         return FakeBackend.seen[2]
 
@@ -151,7 +249,35 @@ class TestCli:
         assert self._words(tmp_path, "--language", "ja") == ["SEG"]
 
     def test_pretokenized_keeps_whitespace_words(self, tmp_path):
-        assert self._words(tmp_path, "--language", "ja", "--pretokenized") == ["私は", "行きます"]
+        assert self._words(tmp_path, "--language", "ja", "--pretokenized") == [
+            "わたしは", "いきます"]
 
     def test_other_languages_are_not_segmented(self, tmp_path):
-        assert self._words(tmp_path) == ["私は", "行きます"]
+        assert self._words(tmp_path) == ["わたしは", "いきます"]
+
+    def test_transcript_is_unwrapped_and_composed(self, tmp_path):
+        text = "\ufeff" + unicodedata.normalize("NFD", "私は学\n校が\n\n好き")
+        self._words(tmp_path, "--language", "ja", text=text)
+        self.segment.assert_called_once_with("私は学校が 好き")
+
+    def test_byte_order_mark_is_dropped(self, tmp_path):
+        assert self._words(tmp_path, text="\ufeffHello world") == ["Hello", "world"]
+
+    def test_pretokenized_line_breaks_separate_words(self, tmp_path):
+        assert self._words(tmp_path, "--language", "ja", "--pretokenized",
+                           text="わたしは\nいきます") == ["わたしは", "いきます"]
+
+    def test_missing_dictionary_is_reported_before_loading_a_model(self, tmp_path, capsys):
+        wav, txt = tmp_path / "a.wav", tmp_path / "t.txt"
+        _write_wav(wav)
+        txt.write_text("学校へ 行きました", encoding="utf-8")
+        argv = ["sherox.align", "--wav", str(wav), "--transcript", str(txt),
+                "--language", "ja", "--pretokenized"]
+        with patch("sys.argv", argv), patch.dict("sys.modules", {"fugashi": None}), \
+                patch.object(align_module, "get_backend") as get_backend, \
+                pytest.raises(SystemExit) as e:
+            align_module.main()
+        assert e.value.code == 1
+        get_backend.assert_not_called()
+        err = " ".join(capsys.readouterr().err.split())       # rich wraps long lines
+        assert "pip install 'sherox[align-ja]'" in err

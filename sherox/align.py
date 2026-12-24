@@ -26,11 +26,13 @@ import json
 import os
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 from rich.console import Console
+from rich.text import Text
 
 from . import AlignmentError, AudioError, ConfigError, SherpaError
 from .alignment import AlignmentResult, available_backends, get_backend, split_words
@@ -39,15 +41,20 @@ from .audio import read_wav
 from .utils import run_cli as _run_cli
 
 _SAMPLE_RATE = 16000
-_err_console = Console(stderr=True)
+# No markup: messages contain transcript words and "sherox[align]".
+_err_console = Console(stderr=True, highlight=False, markup=False)
+
+
+def _log(label: str, color: str, msg: str) -> None:
+    _err_console.print(Text.assemble((f"[{label}]", f"bold {color}"), f" {msg}"))
 
 
 def _info(msg: str) -> None:
-    _err_console.print(f"[bold green]\\[info][/bold green] {msg}")
+    _log("info", "green", msg)
 
 
 def _warn(msg: str) -> None:
-    _err_console.print(f"[bold yellow]\\[warn][/bold yellow] {msg}")
+    _log("warn", "yellow", msg)
 
 
 def _error(msg: str, exc_type: type[SherpaError] = ConfigError) -> None:
@@ -107,14 +114,21 @@ def load_audio(path: str) -> np.ndarray:
     return np.concatenate(chunks).astype(np.float32)
 
 
-def load_transcript(path: str) -> str:
+def load_transcript(path: str, unwrap_japanese: bool = False) -> str:
+    """Read a transcript, with whitespace normalised to single spaces.
+
+    ``unwrap_japanese`` prepares it for :func:`japanese.segment`: line breaks
+    inside Japanese text are dropped instead of becoming word boundaries.
+    """
     p = Path(path)
     if not p.is_file():
         _error(f"Transcript file not found: {path}")
     try:
-        text = p.read_text(encoding="utf-8")
+        text = p.read_text(encoding="utf-8-sig")      # drops a byte order mark
     except (OSError, UnicodeDecodeError) as exc:
         _error(f"Could not read transcript '{path}': {exc}")
+    if unwrap_japanese:
+        text = japanese.join_lines(unicodedata.normalize("NFC", text))
     text = " ".join(text.split())
     if not text:
         _error(f"Transcript is empty: {path}")
@@ -125,12 +139,13 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
     """Validate inputs, run the backend and package the result."""
     if args.threads <= 0:
         _error(f"--threads must be > 0, got {args.threads}")
-    transcript = load_transcript(args.transcript)
+    is_japanese = japanese.is_japanese(args.language)
+    segment = is_japanese and not args.pretokenized
+    transcript = load_transcript(args.transcript, unwrap_japanese=segment)
     audio = load_audio(args.wav)
-    if japanese.is_japanese(args.language) and not args.pretokenized:
-        words = japanese.segment(transcript)
-    else:
-        words = split_words(transcript)
+    words = japanese.segment(transcript) if segment else split_words(transcript)
+    if is_japanese and not args.model_dir:
+        japanese.check_dictionary(words)      # before the default model is downloaded
 
     backend = get_backend(
         args.backend,
@@ -193,7 +208,7 @@ def _main_impl() -> None:
         else:
             sys.stdout.write(payload + "\n")
     except SherpaError as exc:
-        _err_console.print(f"[bold red]\\[error][/bold red] {exc}")
+        _log("error", "red", str(exc))
         raise
     if result.num_unaligned:
         missed = [w.word for w in result.words if w.status != "aligned"]

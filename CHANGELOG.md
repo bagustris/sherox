@@ -24,8 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ALIGN_MODEL.md`.
 - `sherox.align --language ja`: Japanese forced alignment with a hiragana
   wav2vec2 CTC model (auto-downloaded, ~317 MB). Unspaced text is segmented
-  into words and kanji, katakana and numbers are converted to their reading;
-  `--pretokenized` keeps existing spaces. Install with the new optional extra
+  into words, and kanji, katakana, numbers and dates are converted to their
+  reading; `--pretokenized` keeps existing spaces. Install with the new optional extra
   `sherox[align-ja]`.
 
 ### Changed

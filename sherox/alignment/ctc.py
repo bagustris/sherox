@@ -363,9 +363,10 @@ class CtcOnnxBackend(AlignerBackend):
             if len(tok) == 1 and tok not in _DELIMITER_CANDIDATES
         }
         # Hiragana but no kanji: Japanese words must be given as their reading.
-        self.hiragana_only = "あ" in self._char_ids and not any(
+        self.kana_only = "あ" in self._char_ids and not any(
             "\u4e00" <= tok <= "\u9fff" for tok in self._char_ids
         )
+        self.has_katakana = "ア" in self._char_ids
 
     def _load_preprocessor(self) -> None:
         self.do_normalize = True
@@ -396,9 +397,9 @@ class CtcOnnxBackend(AlignerBackend):
         return ids
 
     def _spoken_forms(self, words: list[str], language: str) -> list[str]:
-        """The text to align for each word: its reading for a hiragana model."""
-        if self.hiragana_only and normalize_language(language) == "ja":
-            return japanese.readings(words)
+        """The text to align for each word: its reading for a kana model."""
+        if self.kana_only and normalize_language(language) == "ja":
+            return japanese.readings(words, keep_katakana=self.has_katakana)
         return words
 
     # -- inference -----------------------------------------------------------

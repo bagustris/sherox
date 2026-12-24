@@ -72,22 +72,26 @@ The Japanese model emits **hiragana**, so with `--language ja` sherox:
 
 1. **segments** the transcript into words. A word is a content word plus the
    particles, auxiliaries and suffixes after it: `私は学校へ行きました。` →
-   `私は` / `学校へ` / `行きました。`. If your transcript already has a space
-   between words, pass `--pretokenized` to keep them as they are;
-2. **converts each word to its hiragana reading** (kanji, katakana and whole
-   numbers up to 8 digits), using the surrounding words as context. The output
-   still shows the word as written.
+   `私は` / `学校へ` / `行きました。`. A space or a blank line always separates
+   words; a single line break inside Japanese text is treated as line wrapping
+   and ignored. If your transcript already has a space between words, pass
+   `--pretokenized` to keep them as they are;
+2. **converts each word to its hiragana reading** (kanji, katakana, numbers,
+   dates such as `4月1日`, and the symbols and Latin words the dictionary knows,
+   such as `%`, `℃`, `kg` and `NHK`), using the surrounding words as context. The
+   output still shows the word as written.
 
 Both steps use `fugashi` with the `unidic-lite` dictionary. A `--pretokenized`
 transcript written only in kana needs neither, so `sherox[align]` is enough.
 Step 2 also applies to a `--model-dir` whose vocabulary has hiragana but no
-kanji.
+kanji; if it has katakana too, katakana words are left as they are.
 
 Known limits: a wrong dictionary reading (names, 何 as なに/なん, counters such
-as 一人) shifts times slightly rather than failing; words in Latin script
-(`YouTube`) have no reading and come back `unaligned` unless kana is attached
-to them (`YouTubeを` is timed by its `を` only), so write them in katakana for
-best results.
+as 一人 or 4時) shifts times slightly rather than failing. Numbers of more than 8
+digits are read digit by digit unless they have thousands separators. Latin
+words the dictionary lacks (`YouTube`) have no reading and come back `unaligned`
+unless kana is attached to them (`YouTubeを` is timed by its `を` only), so write
+them in katakana for best results.
 
 From Python, `get_backend("ctc", language="ja").align(audio, 16000, words, "ja")`
 takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
@@ -115,7 +119,8 @@ takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
 - Every key is always present; missing values are `null`.
 - `words` has exactly one record per whitespace-separated transcript word (for
   Japanese: per segmented word), in transcript order. `word` is the original token **including punctuation and
-  casing**. Whitespace in the transcript is normalised to single spaces.
+  casing**. Whitespace in the transcript is normalised to single spaces
+  (segmented Japanese is also put in Unicode NFC, with wrapped lines joined).
 - `start` / `end`: seconds from the start of the audio.
 - `score`: mean model posterior (0–1) over the word's frames; higher is more
   confident. Backends that cannot provide a confidence emit `null`.
