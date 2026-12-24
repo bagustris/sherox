@@ -45,7 +45,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and outputs, and feature names are validated; missing features, non-finite
   values, unsupported preprocessing and pickle bundles are errors. Install with
   the new optional extra `sherox[predict]`. The bundle contract is documented in
-  `PREDICT_MODEL.md`. Audio input is not supported yet.
+  `PREDICT_MODEL.md`.
+- `sherox.predict --audio` and `--segments`: prediction from audio files or parts
+  of them, for bundles that declare openSMILE functionals (`eGeMAPSv02`,
+  `eGeMAPSv01a`, `GeMAPSv01a` or `ComParE_2016`). The openSMILE version, sampling
+  rate and settings must match the bundle's declaration; anything else is an error.
+  Install with the new optional extra `sherox[predict-audio]` (openSMILE's license
+  allows non-commercial use only) (#20).
+- `sherox.predict --hf-repo USER/NAME --revision COMMIT`: ONNX bundles from
+  Hugging Face, pinned to a commit, verified and cached. The repository, commit and
+  license are part of the JSON output (#20).
+- `sherox.predict_server`: HTTP API for one ONNX bundle with `/predict` (feature
+  vectors), `/predict/audio` and `/health` (#20).
 
 ### Changed
 - `sherox.align` downloads the English model from a pinned revision.

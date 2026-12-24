@@ -3,6 +3,7 @@
 A bundle is a directory with a ``manifest.json``, a ``feature_schema.json`` and
 one self-contained ONNX graph.  The contract is documented in PREDICT_MODEL.md;
 it extends the Nkululeko bundle manifest but does not depend on Nkululeko.
+Extraction of the features from audio is in ``audio_features.py``.
 
     from sherox.bundle import OnnxBundle
 
@@ -119,12 +120,13 @@ def _parse_json(data: bytes, name: str) -> dict:
     return obj
 
 
-def _artifact_path(root: Path, artifacts: dict, key: str) -> tuple[str, Path]:
-    """Return the relative name and path of an artifact inside the bundle.
+def _artifact_name(manifest: dict, key: str) -> str:
+    """Return the relative name of an artifact inside the bundle.
 
     The check is lexical on purpose: Hugging Face snapshots are symlinks, so
     resolving the path would reject legitimate files.
     """
+    artifacts = _get(manifest, "artifacts", dict, "manifest.json")
     name = _get(artifacts, key, str, "manifest.artifacts")
     posix = PurePosixPath(name)
     if (
@@ -135,10 +137,26 @@ def _artifact_path(root: Path, artifacts: dict, key: str) -> tuple[str, Path]:
         or ".." in posix.parts
     ):
         raise ConfigError(f"Invalid bundle: unsafe artifact path '{name}'")
+    return name
+
+
+def _artifact_path(root: Path, manifest: dict, key: str) -> tuple[str, Path]:
+    name = _artifact_name(manifest, key)
     path = root / name
     if not path.is_file():
         raise ModelNotFoundError(f"Bundle artifact not found: {path}")
     return name, path
+
+
+def artifact_names(manifest_json: bytes) -> list[str]:
+    """Return the files that inference needs besides ``manifest.json``.
+
+    Lets a downloader fetch nothing else, and refuse an unsupported bundle
+    before it downloads the model.
+    """
+    manifest = _parse_json(manifest_json, "manifest.json")
+    _check_version(manifest)
+    return [_artifact_name(manifest, key) for key in ("feature_schema", "model")]
 
 
 def _read_verified(path: Path, name: str, expected: str) -> bytes:
@@ -149,7 +167,7 @@ def _read_verified(path: Path, name: str, expected: str) -> bytes:
     if hashlib.sha256(data).hexdigest() != expected.lower():
         raise ConfigError(
             f"Checksum mismatch for '{name}': the file is corrupt or was changed "
-            "after export"
+            f"after export ({path})"
         )
     return data
 
@@ -283,10 +301,9 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
     version = _check_version(manifest)
     task = _choice(manifest, "task", TASKS, "manifest.json")
 
-    artifacts = _get(manifest, "artifacts", dict, "manifest.json")
     checksums = _get(manifest, "checksums", dict, "manifest.json")
-    model_name, model_path = _artifact_path(root, artifacts, "model")
-    schema_name, schema_path = _artifact_path(root, artifacts, "feature_schema")
+    model_name, model_path = _artifact_path(root, manifest, "model")
+    schema_name, schema_path = _artifact_path(root, manifest, "feature_schema")
     model_sha256 = _get(checksums, model_name, str, "manifest.checksums")
     schema_sha256 = _get(checksums, schema_name, str, "manifest.checksums")
     columns = _parse_columns(
@@ -348,6 +365,91 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
         target_factor=_parse_target_factor(manifest, task),
         manifest=manifest,
     )
+
+
+def verify_files(model_dir: Union[str, Path]) -> None:
+    """Validate the metadata and compare all files with their checksums."""
+    spec = load_spec(model_dir)
+    _read_verified(spec.model_path, spec.model_path.name, spec.model_sha256)
+
+
+# ── Audio input ──────────────────────────────────────────────────────────────
+
+# openSMILE sets whose features were compared with Nkululeko's (PREDICT_MODEL.md).
+AUDIO_FEATURE_SETS = ("eGeMAPSv02", "eGeMAPSv01a", "GeMAPSv01a", "ComParE_2016")
+_AUDIO_KEYS = {
+    "type", "set", "level", "sampling_rate", "granularity", "extractor_versions",
+    # Applied to the features after extraction, or without effect on openSMILE
+    # functionals: the graph scales, and the feature schema lists a selection.
+    "scale", "features", "pooling", "nan_strategy",
+}
+_GRANULARITY = "one vector per file or segment"
+
+
+@dataclass(frozen=True)
+class AudioSpec:
+    """How to compute a bundle's features from audio, as declared by its manifest."""
+
+    extractor: str          # opensmile
+    extractor_version: str
+    feature_set: str
+    feature_level: str
+    sampling_rate: int
+
+
+def load_audio_spec(spec: BundleSpec) -> AudioSpec:
+    """Read the feature extraction from the manifest's ``features`` section.
+
+    Separate from :func:`load_spec`, because a bundle without a supported
+    extractor is still valid for ready-made features.  Everything that can
+    change the features must be declared and supported; otherwise this raises
+    :class:`ConfigError`.
+    """
+    where = "manifest.features"
+    hint = " Compute the features as in training and pass those instead of audio."
+
+    def unsupported(why: str) -> ConfigError:
+        return ConfigError(f"This bundle does not support audio input: {why}.{hint}")
+
+    if spec.input_stage != "raw":
+        raise unsupported("its features need preprocessing outside the ONNX graph")
+    features = spec.manifest.get("features")
+    if not isinstance(features, dict):
+        raise unsupported("its manifest does not describe the feature extraction")
+    if features.get("omitted_settings"):
+        raise unsupported(
+            f"the exporter left out feature settings ({features['omitted_settings']})"
+        )
+    if features.get("type") != ["os"]:
+        raise unsupported(
+            f"feature type {features.get('type')} is not available (only ['os'], openSMILE)"
+        )
+    if features.get("set") not in AUDIO_FEATURE_SETS:
+        raise unsupported(
+            f"openSMILE set '{features.get('set')}' is not available "
+            f"(only {', '.join(AUDIO_FEATURE_SETS)})"
+        )
+    if features.get("level") != "functionals":
+        raise unsupported(
+            f"feature level '{features.get('level')}' is not available (only 'functionals')"
+        )
+    if features.get("granularity", _GRANULARITY) != _GRANULARITY:
+        raise unsupported(f"unknown granularity '{features['granularity']}'")
+    unknown = sorted(set(features) - _AUDIO_KEYS - {"omitted_settings"})
+    if unknown:
+        raise unsupported(f"unknown feature settings: {', '.join(unknown)}")
+    rate = features.get("sampling_rate")
+    if type(rate) is not int or rate <= 0:
+        raise unsupported(
+            f"'sampling_rate' in {where} is {rate!r}, so the sampling rate of the "
+            "training audio is mixed or unknown"
+        )
+    versions = features.get("extractor_versions")
+    version = versions.get("opensmile") if isinstance(versions, dict) else None
+    if not isinstance(version, str) or not version:
+        raise unsupported(f"'extractor_versions' in {where} does not state the "
+                          "openSMILE version")
+    return AudioSpec("opensmile", version, features["set"], "functionals", rate)
 
 
 # ── External tensor data ─────────────────────────────────────────────────────

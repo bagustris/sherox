@@ -1,14 +1,21 @@
 # ONNX Bundle Prediction (`sherox.predict`)
 
 `sherox.predict` runs a classifier or regressor that was trained and exported
-elsewhere, on feature vectors you already have. It needs only `onnxruntime`: no
-training framework, no scikit-learn, no PyTorch, and it never loads pickle files.
+elsewhere, on feature vectors you already have or on audio files. It needs only
+`onnxruntime`, and openSMILE for audio: no training framework, no scikit-learn, no
+PyTorch, and it never loads pickle files. `sherox.predict_server` offers the same
+over HTTP.
 
 ```bash
 pip install 'sherox[predict]'
 
 sherox.predict --model-dir ./bundle --features features.csv \
                --output predictions.json
+
+pip install 'sherox[predict-audio]'     # adds openSMILE, see "Audio input"
+
+sherox.predict --model-dir ./bundle --audio a.wav b.wav
+sherox.predict --model-dir ./bundle --segments segments.csv
 ```
 
 To export a bundle from a trained Nkululeko experiment (needs a Nkululeko
@@ -38,6 +45,93 @@ A UTF-8 CSV with a header and one row per sample.
 - Blank lines are skipped, except in a file with a single column, where they are
   an error because they could be missing values. Write those as `""`.
 - Malformed rows, unclosed quotes and numbers such as `1_5` are errors.
+
+## Audio input
+
+A model is only valid for features computed exactly as in training. `sherox`
+therefore computes features only if the bundle declares an extraction it
+supports, and refuses everything else instead of guessing. Such a bundle can still
+be used with `--features`.
+
+| `features` key in the manifest | Must be |
+|---|---|
+| `type` | `["os"]` (openSMILE), nothing else and no combination |
+| `set` | `eGeMAPSv02`, `eGeMAPSv01a`, `GeMAPSv01a` or `ComParE_2016` |
+| `level` | `functionals` |
+| `sampling_rate` | The rate of the training audio. `null` (mixed or unknown) is refused. |
+| `extractor_versions.opensmile` | The installed openSMILE version. 2.4.2, 2.5.0, 2.5.1 and 2.6.0 count as the same, because they compute identical features. |
+| `granularity` | `one vector per file or segment`, or absent |
+| `omitted_settings` | Absent or empty |
+
+`scale`, `features`, `pooling` and `nan_strategy` are accepted, because they do not
+change openSMILE functionals. Any other key is refused, because it could.
+`preprocessing.input_stage` must be `raw`.
+
+The audio must be mono and have exactly the declared sampling rate. Nothing is
+resampled or mixed down; the error message shows an `ffmpeg` command that does it.
+(Nkululeko itself does not check either: it computes features at whatever rate a
+file has, and uses the first channel.) All formats that `soundfile` can read work.
+Audio too short for a single openSMILE frame (about 60 ms), audio with NaN or
+infinite samples, and files that do not state their length (FLAC written to a pipe)
+are errors.
+
+`--segments` takes a CSV with the column `file` and optionally `start` and `end`,
+and predicts once per row. Other columns are ignored with a warning.
+
+- Times are seconds (`1.25`) or pandas times as in Nkululeko's segmented CSV files
+  (`0 days 00:00:01.250000`). An empty `start` is the beginning of the file, an
+  empty `end` its end.
+- Relative paths are relative to the current directory.
+- A segment that is empty or ends after the file (by more than 10 ms) is an error.
+
+If one file fails, the command fails and writes nothing.
+
+openSMILE is not free software: its
+[license](https://github.com/audeering/opensmile-python/blob/main/LICENSE) allows
+research and other non-commercial use only. `sherox[predict]` does not install it.
+
+## Bundles from Hugging Face
+
+```bash
+sherox.predict --hf-repo user/model --revision <commit> --audio a.wav
+```
+
+- The bundle must be at the top level of a public model repository.
+- `--revision` must be a full commit hash, because branches and tags can move.
+  Without it, the error message shows the current commit.
+- Only `manifest.json`, the feature schema and the graph are downloaded. No code
+  from the repository runs, and pickle bundles are refused before the download.
+- A bundle enters the cache (`~/.cache/sherox/models/hf-bundles`, or below
+  `SHEROX_CACHE_DIR`) only after its checksums match, and they are checked again at
+  every start. Cached bundles work offline.
+- The repository, commit and license are written to `source` in the JSON. A missing
+  license is reported with a warning.
+- Private or gated repositories: `hf download user/model --local-dir ./bundle`, then
+  `--model-dir ./bundle`.
+- `HF_ENDPOINT` selects a mirror.
+
+## REST API
+
+```bash
+pip install 'sherox[server,predict-audio]'
+
+sherox.predict_server --model-dir ./bundle      # or --hf-repo and --revision; port 8300
+
+curl localhost:8300/health
+curl localhost:8300/predict -H 'Content-Type: application/json' \
+     -d '{"columns": ["f1", "f2"], "rows": [[0.1, 0.2], [0.3, null]]}'
+curl localhost:8300/predict/audio -F file=@a.wav
+```
+
+Both `POST` endpoints return the JSON document described below. `null` is a missing
+value. Unusable input gives status `422`. If the bundle does not support audio, or
+openSMILE is not installed, `/predict/audio` gives `501` with the reason and
+`/health` lists only `features` in `inputs`.
+
+The server runs one bundle, which it validates at startup. It has no
+authentication and no limits on request size or rate, and listens on all network
+interfaces like the other sherox servers. Use `--host 127.0.0.1` or a reverse proxy
+if others can reach the machine.
 
 ## Output
 
@@ -70,6 +164,10 @@ Models with only decision values report them as `scores`. For regression,
 `prediction` is a number on the original scale of the target (see
 `target_divide_by`) and `classes` is empty.
 
+For audio input, `feature_extractor` has the `name`, installed `version`, `set`,
+`level` and `sampling_rate` that were used. For Hugging Face bundles, `source` has
+`hf_repo`, `revision` and `license` (`null` if not stated).
+
 The JSON is always UTF-8. `--output` keeps the permissions of an existing file and
 follows symlinks.
 
@@ -86,8 +184,21 @@ result.probabilities                            # (rows, classes) array or None
 result.classes                                  # column order of the array
 ```
 
+With audio:
+
+```python
+from sherox.audio_features import AudioFeatureExtractor
+
+extractor = AudioFeatureExtractor(bundle.spec)
+row = extractor.extract("a.wav", start=0.5, end=2.0)    # seconds; default: whole file
+result = bundle.predict(row, columns=extractor.columns)
+```
+
+`sherox.hub.fetch_bundle(repo, revision)` downloads a bundle and returns its
+directory and source.
+
 Invalid bundles or inputs raise `sherox.ConfigError`; missing files raise
-`sherox.ModelNotFoundError`.
+`sherox.ModelNotFoundError`, and unusable audio raises `sherox.AudioError`.
 
 ## Bundle format (version 2.x)
 
@@ -147,8 +258,8 @@ Unknown keys are ignored. Nkululeko also writes these, which `sherox` does not
 check or enforce: `labels`, `tolerance` (the numerical bound its exporter tested
 the graph against), `onnx.ir_version`, `onnx.exporter`, `onnx.outputs[].shape`
 and `artifacts.inference_config`. `features` describes how the features were
-extracted; if it has `omitted_settings`, the extraction cannot be reproduced from
-the bundle, so future audio input must refuse such a bundle.
+extracted. It is used only for [audio input](#audio-input), where unknown keys in
+it are an error.
 
 If a `label` output is declared, its class ids are checked against `classes` even
 when the prediction comes from `argmax`. Declaring it lets `sherox` detect a wrong
@@ -186,12 +297,29 @@ Other models may work if they can be exported to this format, but are untested.
 With `knn` and `knn_reg`, single predictions can differ from native ones when
 several training samples are exactly equally far away, e.g. duplicates.
 
+### Audio input
+
+Checked on 2026-12-24 with openSMILE 2.6.0 and the same Nkululeko commit: models
+trained on 360 files of the Polish data set and tested on the other 90, given to
+`sherox.predict` as audio files, in an environment without scikit-learn, PyTorch or
+Nkululeko. The reference is `nkululeko.infer`'s own feature extraction and
+prediction from the same files.
+
+| Feature set | Model | Input | Labels equal | Difference |
+|-------------|-------|-------|--------------|------------|
+| `eGeMAPSv02` | `svm`, `xgb` | files | 90/90 | < 1e-9 |
+| `eGeMAPSv02` | `svr` | files | – | < 1e-7 |
+| `eGeMAPSv02` | `svm` | segments | 90/90 | < 1e-9 |
+| `eGeMAPSv01a`, `GeMAPSv01a`, `ComParE_2016` | `svm` | files | 90/90 | < 1e-9 |
+
 ## Limitations
 
-- Fixed-size feature vectors only. WAV input, frame sequences and automatic
-  feature extraction are not supported; feature extraction must match training.
+- One fixed-size feature vector per file or segment. Models on frame sequences are
+  not supported, and neither are extractors other than openSMILE.
 - Single-target regression only.
-- Local directories only; no Hugging Face download and no REST endpoint.
+- openSMILE converts audio to 16 bits without clipping, so samples at or above full
+  scale, which only floating-point files can have, wrap around. Nkululeko does the
+  same, so this is not corrected.
 - Checksums detect corruption, not tampering: whoever can change the model can
   also change the manifest. ONNX graphs cannot run Python code, but a graph can
   still use a lot of memory or CPU, so load bundles from sources you trust.

@@ -19,7 +19,7 @@ _SUBCOMMANDS = {
     "lid":          "Language identification",
     "segment":      "VAD-based audio segmentation",
     "align":        "Word-level forced alignment of a transcript to audio",
-    "predict":      "Classification/regression from features with an ONNX bundle",
+    "predict":      "Classification/regression from audio or features (ONNX bundle)",
     "kws":          "Keyword / wake-word spotting",
     "wake":         "Wake-word detection (livekit-wakeword, custom ONNX)",
     "server":       "HTTP/WebSocket ASR server",
