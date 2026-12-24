@@ -151,6 +151,8 @@ def run_predict(cfg: PredictConfig) -> dict[str, Any]:
             if matrix is not None:
                 entry[name] = dict(zip(result.classes, matrix[i].tolist()))
         predictions.append(entry)
+    # Shown because other tools may report the value without this factor.
+    scale = {} if spec.target_factor == 1 else {"target_divide_by": spec.target_factor}
     return {
         "schema_version": SCHEMA_VERSION,
         "task": spec.task,
@@ -158,6 +160,7 @@ def run_predict(cfg: PredictConfig) -> dict[str, Any]:
         "model_type": spec.model_type,
         "model_sha256": spec.model_sha256,
         "input_stage": spec.input_stage,
+        **scale,
         "provider": bundle.provider,
         "classes": list(spec.class_labels),
         "predictions": predictions,

@@ -212,6 +212,22 @@ class TestParity:
         with pytest.raises(ConfigError, match="not a distribution"):
             OnnxBundle(path).predict(X_TEST, COLUMNS)
 
+    def test_label_output_wins_over_the_highest_column(self, tmp_path):
+        """The two can differ: skl2onnx flips the scores of a two-class SVC."""
+        from sklearn.svm import SVC
+
+        y = np.where(Y_CLASS == 9, 5, Y_CLASS)
+        model = _pipeline(SVC()).fit(X_TRAIN, y)
+        path = write_bundle(
+            tmp_path / "b", model, task="classification", prediction=BY_LABEL,
+            outputs=[_out("probabilities", "scores"), LABEL],     # label is not first
+        )
+        edit_manifest(path, lambda m: m["classes"].pop())
+        result = OnnxBundle(path).predict(X_TEST, COLUMNS)
+        assert result.predictions == [dict(CLASSES)[int(c)] for c in model.predict(X_TEST)]
+        highest = [result.classes[i] for i in result.scores.argmax(axis=1)]
+        assert highest != result.predictions
+
     def test_string_class_ids(self, tmp_path):
         from sklearn.linear_model import LogisticRegression
 
@@ -590,6 +606,13 @@ class TestCli:
         values = [p["prediction"] for p in doc["predictions"]]
         np.testing.assert_allclose(values, regressor.predict(X_TEST), atol=1e-4)
         assert "probabilities" not in doc["predictions"][0]
+        assert "target_divide_by" not in doc
+
+    def test_target_divide_by_is_reported(self, reg_dir, tmp_path, monkeypatch, capsys):
+        edit_manifest(reg_dir, lambda m: m.update(target_divide_by=100))
+        path = write_csv(tmp_path / "f.csv", X_TEST.tolist(), COLUMNS)
+        run(monkeypatch, "--model-dir", reg_dir, "--features", path)
+        assert json.loads(capsys.readouterr().out)["target_divide_by"] == 100
 
     def test_empty_cell_is_missing_value(self, clf_dir, classifier, tmp_path, monkeypatch, capsys):
         path = write_csv(tmp_path / "f.csv", [[500, "", 0.05, 50]], COLUMNS)

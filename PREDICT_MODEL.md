@@ -62,7 +62,10 @@ A UTF-8 CSV with a header and one row per sample.
 }
 ```
 
-`probabilities` is present only if the bundle declares a probability output.
+`probabilities` is present only if the bundle declares a probability output. The
+bundle decides how `prediction` is derived, so it is not always the class with the
+highest probability: an SVM predicts by voting and estimates probabilities
+separately.
 Models with only decision values report them as `scores`. For regression,
 `prediction` is a number on the original scale of the target (see
 `target_divide_by`) and `classes` is empty.
@@ -133,7 +136,7 @@ bundle/
 | `classes` | Classification only: class ids (all integers or all strings) and labels, **in probability column order**. |
 | `onnx.input` | Name, `float32` or `float64`, and shape `[null, features]`. A batch size of `1` is also accepted. |
 | `onnx.outputs[]` | `role` is `label`, `probabilities`, `scores` or `value` (regression). `kind` is `tensor` or `zipmap` (a list of class-id-to-value maps; `probabilities` and `scores` only). `dtype` is the element or map value type. |
-| `target_divide_by` | Regression only, optional: the target was divided by this number for training. `sherox` multiplies the output by it, so predictions are on the original scale. Must be finite and not zero. |
+| `target_divide_by` | Regression only, optional: the target was divided by this number for training. `sherox` multiplies the output by it, so predictions are on the original scale, and repeats the number in the JSON. `nkululeko.infer` and Nkululeko experiments report the divided value instead, so divide by it before comparing. Must be finite and not zero. |
 | `prediction` | How the prediction is derived. `label`: decode that output's class id. `argmax`: largest column of a `probabilities` or `scores` output. `value`: regression. Exporters should choose the rule the original model uses; for some models (e.g. SVC with probabilities) `label` and `argmax` can disagree. `argmax` over `scores` needs scores that are higher for more likely classes; skl2onnx breaks this for a two-class `SVC` without probabilities (the columns are sign-flipped), so use `label` there. |
 | `preprocessing.input_stage` | `raw`: pass features as extracted. `transformed`: the caller must already have applied the training-time preprocessing; `sherox.predict` warns. |
 | `preprocessing.embedded` | Fitted transforms inside the graph, in order. If `features.scale` is set and the stage is `raw`, that scaler must be listed. |
@@ -156,29 +159,29 @@ real graph, so a manifest that does not match its model fails at load time.
 
 ## Verified models
 
-Checked on 2026-12-24 with bundles from a development version of Nkululeko's
-exporter: 90 Polish emotional speech files, 88 eGeMAPSv02 features, and inference
-in an environment without scikit-learn, PyTorch or Nkululeko. "Difference" is the
-largest absolute difference in any probability or predicted value.
+Checked on 2026-12-24 with bundles from
+[felixbur/nkululeko#508](https://github.com/felixbur/nkululeko/pull/508) (commit
+4eb506b9): 90 Polish emotional speech files, 88 eGeMAPSv02 features, and inference
+in an environment without scikit-learn, PyTorch or Nkululeko. The reference is what
+the Nkululeko experiment itself predicted. "Difference" is the largest absolute
+difference in any probability or predicted value.
 
-| Nkululeko model | Task | Compared with | Labels equal | Difference |
-|-----------------|------|---------------|--------------|------------|
-| `svm` | classification | native | 90/90 | 7e-7 |
-| `xgb` | classification | native | 90/90 | 1e-7 |
-| `knn` | classification | native | 90/90 | 2e-8 |
-| `tree` | classification | native | 90/90 | 0 |
-| `bayes` | classification | native | 90/90 | 8e-6 |
-| `svr` | regression | native | – | 8e-7 |
-| `knn_reg` | regression | native | – | 7e-8 |
-| `tree_reg` | regression | native | – | 3e-8 |
-| `xgr` | regression | native | – | 8e-7 |
-| `lin_reg` | regression | native | – | 9e-7 |
-| `mlp` | classification | Nkululeko's ONNX path only | 90/90 | 3e-8 |
-| `mlp_reg` | regression | Nkululeko's ONNX path only | – | 3e-8 |
+| Nkululeko model | Task | Labels equal | Difference |
+|-----------------|------|--------------|------------|
+| `svm` | classification | 90/90 | 7e-7 |
+| `xgb` | classification | 90/90 | 1e-7 |
+| `knn` | classification | 90/90 | 2e-8 |
+| `tree` | classification | 90/90 | 0 |
+| `bayes` | classification | 90/90 | 8e-6 |
+| `mlp` | classification | 90/90 | 6e-8 |
+| `svr` | regression | – | 8e-7 |
+| `knn_reg` | regression | – | 7e-8 |
+| `tree_reg` | regression | – | 3e-8 |
+| `xgr` | regression | – | 8e-7 |
+| `lin_reg` | regression | – | 9e-7 |
+| `mlp_reg` | regression | – | 4e-7 |
 
-For the two MLPs, the comparison with the native PyTorch model was made on the
-Nkululeko side only (labels equal, difference below 3e-7). Other models may work
-if they can be exported to this format, but are untested.
+Other models may work if they can be exported to this format, but are untested.
 
 With `knn` and `knn_reg`, single predictions can differ from native ones when
 several training samples are exactly equally far away, e.g. duplicates.
