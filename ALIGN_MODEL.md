@@ -21,6 +21,13 @@ sherox.align --wav audio.wav --transcript transcript.txt \
              --language ja --output alignment.json
 ```
 
+To also check whether the transcript matches the audio (see
+[Quality check](#quality-check---quality-check)):
+
+```bash
+sherox.align --wav audio.wav --transcript transcript.txt --quality-check
+```
+
 Without `--output` the JSON is printed to stdout (logs go to stderr, so the
 stream stays valid JSON). Exit code is `1` on any runtime error (nothing is written; an existing output file is left untouched) and `2` for command-line usage errors.
 
@@ -34,6 +41,7 @@ Alignment engines sit behind a small interface
 (`sherox/alignment/base.py::AlignerBackend`). To add one (e.g. WhisperX or
 Montreal Forced Aligner), subclass it, implement `align(audio, sample_rate,
 words, language)` and register `"name": "module:Class"` in `_BACKENDS`.
+Diagnostics are optional: set `has_diagnostics` and override `align_detailed`.
 The CLI passes `model_dir`, `device`, `num_threads` and `language` as keyword
 arguments to the constructor; the base class accepts and ignores them, so an
 align-only backend works unchanged. Backends are imported lazily, so heavyweight dependencies (PyTorch, WhisperX,
@@ -50,6 +58,8 @@ not change when a backend is added.
 |-------|----------|------|----------|
 | `wav2vec2-base-960h` (int8 ONNX, [Xenova export](https://huggingface.co/Xenova/wav2vec2-base-960h)) | `en` | ~95 MB | `~/.cache/sherox/models/wav2vec2-base-960h-onnx` (auto-downloaded on first use; override the cache root with `SHEROX_CACHE_DIR`) |
 | `wav2vec2-japanese-hiragana` (ONNX, [juujika export](https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx), pinned revision) | `ja` | ~317 MB | `~/.cache/sherox/models/wav2vec2-japanese-hiragana-onnx` (same) |
+
+Both downloads are pinned to a revision. `wav2vec2-base-960h` is Apache-2.0.
 
 `--language` selects the model; languages other than **English and Japanese**
 are rejected with an error. The Japanese model's repository has no model card
@@ -116,7 +126,9 @@ takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
 }
 ```
 
-- Every key is always present; missing values are `null`.
+- Every key above is always present; missing values are `null`. `diagnostics` is
+  added only by `--quality-check`, with its own `version`; the other fields do not
+  change.
 - `words` has exactly one record per whitespace-separated transcript word (for
   Japanese: per segmented word), in transcript order. `word` is the original token **including punctuation and
   casing**. Whitespace in the transcript is normalised to single spaces
@@ -134,6 +146,97 @@ takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
   than the audio can support, unsupported language, missing model, missing
   `onnxruntime`) abort with exit code 1 and an `[error]` message on stderr.
 
+## Quality check (`--quality-check`)
+
+The check compares the transcript with what the same model hears when it is not
+told the transcript (greedy CTC decoding). It needs the `ctc` backend and no extra
+model. `--quality-check` (or `--quality-check warn`) prints a warning and adds
+`diagnostics` to the JSON. `--quality-check fail` exits with code 1 and writes
+nothing unless the verdict is `ok`.
+
+```json
+"diagnostics": {
+  "version": 1, "verdict": "mismatch",
+  "coverage": 0.98, "match_rate": 0.7755, "log_ratio": -173.35, "unsupported": {"5": 1},
+  "issue_counts": {"near_mismatch": 2, "substitution": 1, "low_score": 2, "unsupported_characters": 1, "extra_speech": 0},
+  "heard": "BELOWMIRLEDTHELITTLEAPPLEFELLOFFTHETREEATFIVEO'CLOCK",
+  "words": [
+    {"index": 4, "word": "pumpkin", "expected": "PUMPKIN", "heard": "APPLE", "coverage": 1.0,
+     "unsupported": [], "match_rate": 0.1429, "log_ratio": -89.16, "issues": ["substitution", "low_score"]},
+    {"index": 10, "word": "5", "expected": "", "heard": "FIVE", "coverage": 0.0,
+     "unsupported": ["5"], "match_rate": null, "log_ratio": null, "issues": ["unsupported_characters"]}
+  ],
+  "extra_speech": []
+}
+```
+
+| `verdict` | Meaning |
+|-----------|---------|
+| `mismatch` | A word is suspected not to match, there is speech the transcript lacks, or at most half of the transcript was heard |
+| `incomplete` | No suspected mismatch, but some spoken characters are not in the model's vocabulary (`5`, `é`), so those words are aligned in part or not at all |
+| `ok` | Neither |
+
+| Word `issues` | Meaning |
+|---------------|---------|
+| `substitution` | Something else was heard (`heard`) |
+| `omission` | In the transcript, but not heard |
+| `unsupported_characters` | Listed in `unsupported`. Punctuation, emoji and other decoration do not count |
+| `near_mismatch`, `low_score`, `long_gap` | Hints that the word's boundaries may be off. They do not change the verdict |
+
+- `extra_speech` is speech that the transcript lacks, after word `after_index` or
+  inside it (`-1`: before the first word), with `heard`, `start`, `end` and
+  `log_ratio`. Speech next to a replaced word or one with unsupported characters is
+  put in that word's `heard` instead, unless it is too long for that.
+- `coverage`: share of the spoken characters that the model knows. `match_rate`:
+  share of the expected characters that were heard.
+- `log_ratio`: log-probability of the transcript minus that of the best path, summed
+  over the word's frames (at the top level: over the whole recording). 0 means that
+  nothing speaks against the transcript.
+- A word is reported only if at most half of it was heard **and** its `log_ratio` is
+  at most −30, because models mishear correct words, too. The same goes for the
+  transcript as a whole, unless nothing was heard at all. For Japanese, kana that
+  sound the same are equal (おう/おお/おー, は/わ as a particle, づ/ず).
+
+Everything reported is a suspicion. The check misses words that sound alike (かれの
+for だれの) and very short ones, cannot tell a wrong transcript from an unusual
+pronunciation, and shares the blind spots of the model it uses. It is unreliable for
+clips of a single short word: of 180 correct words of up to four letters, cut out of
+TIMIT sentences, it flagged 29%.
+
+## Evaluation
+
+Measured with [`benchmark/benchmark_align.py`](benchmark/README.md#benchmark_alignpy--forced-alignment-timit)
+on the free TIMIT sample: 160 sentences read by 16 American English speakers, with
+word boundaries set by hand.
+
+**Boundaries** (absolute error; 1394 words, all aligned):
+
+| | mean | median | ≤ 20 ms | ≤ 50 ms | ≤ 100 ms |
+|---|---|---|---|---|---|
+| `ctc`, word start | 54 ms | 53 ms | 18.1% | 47.8% | 91.8% |
+| `ctc`, word end | 44 ms | 36 ms | 31.1% | 66.1% | 92.1% |
+
+Words typically start about 50 ms late and end about 35 ms early, because the model
+emits its symbols in spikes.
+
+**Mismatch detection.** One word per sentence was removed, added or replaced. The
+thresholds were chosen on 8 speakers (dev). These are the results on the other 8
+(64 matching and 192 edited transcripts), which were never used for tuning. They were
+measured twice: a first run, before some bugs were fixed, gave an F1 of 94.3%.
+
+| | precision | recall | F1 | matching transcripts flagged |
+|---|---|---|---|---|
+| `--quality-check` | 98.9% | 91.1% | 94.9% | 3.1% |
+| mean word `score` below 0.978 (best on dev) | 75.8% | 97.9% | 85.5% | 93.8% |
+
+Found: 82.8% of removed, 93.8% of added and 96.9% of replaced words.
+
+**Not evaluated:** Japanese boundaries and mismatch detection (no
+hand-labelled Japanese data was available; six recordings were only checked by
+hand), spontaneous, noisy, child or learner speech, and pronunciation assessment.
+The thresholds were chosen for the default English model; with another
+`--model-dir`, check them on your own data.
+
 ## Limitations
 
 - **Resolution** is one model frame, ~20 ms.
@@ -148,8 +251,9 @@ takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
   recording (e.g. with `sherox.segment`) and align the pieces separately.
   Windowed inference assumes the standard 20 ms wav2vec2 frame stride.
 - **Transcript must match the audio.** Forced alignment always produces *a*
-  result if one exists; a wrong or incomplete transcript yields low `score`s
-  and misplaced words rather than an error. Use `score` to flag them.
+  result if one exists; a wrong or incomplete transcript yields misplaced words
+  rather than an error. Use `--quality-check` to find it; `score` alone is a poor
+  sign (see [Evaluation](#evaluation)).
 - **No text normalisation** (except Japanese readings, above). Numbers, abbreviations and symbols are not
   expanded ("5" → "five"), so they come back `unaligned`; write them out as
   they are spoken for best results.

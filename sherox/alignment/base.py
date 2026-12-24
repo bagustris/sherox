@@ -7,17 +7,22 @@ this module, so engines can be added or replaced without touching either.
 To add a backend, subclass :class:`AlignerBackend`, implement ``align`` and
 register ``"<name>": "<module>:<Class>"`` in :data:`_BACKENDS`.  Backend
 modules are imported lazily, so heavyweight dependencies stay optional.
+Quality diagnostics are optional: a backend that has them also sets
+``has_diagnostics`` and overrides ``align_detailed``.
 """
 from __future__ import annotations
 
 import importlib
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 
 from .. import ConfigError
+
+if TYPE_CHECKING:
+    from .quality import Diagnostics
 
 SCHEMA_VERSION = 1
 
@@ -47,6 +52,14 @@ class WordAlignment:
 
 
 @dataclass
+class DetailedAlignment:
+    """Result of :meth:`AlignerBackend.align_detailed`."""
+
+    words: list[WordAlignment]
+    diagnostics: Optional["Diagnostics"] = None
+
+
+@dataclass
 class AlignmentResult:
     """Complete alignment output; see ``ALIGN_MODEL.md`` for the JSON schema."""
 
@@ -58,13 +71,14 @@ class AlignmentResult:
     sample_rate: int
     transcript: str
     words: list[WordAlignment] = field(default_factory=list)
+    diagnostics: Optional["Diagnostics"] = None
 
     @property
     def num_unaligned(self) -> int:
         return sum(1 for w in self.words if w.status != STATUS_ALIGNED)
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "schema_version": SCHEMA_VERSION,
             "language": self.language,
             "backend": self.backend,
@@ -80,6 +94,10 @@ class AlignmentResult:
             "num_unaligned": self.num_unaligned,
             "words": [w.to_dict() for w in self.words],
         }
+        # Present only when asked for, so the default output never changes.
+        if self.diagnostics is not None:
+            out["diagnostics"] = self.diagnostics.to_dict()
+        return out
 
 
 def split_words(transcript: str) -> list[str]:
@@ -94,6 +112,8 @@ class AlignerBackend(ABC):
     name: str = ""
     #: Identifier of the underlying model, recorded in the output.
     model_name: str = ""
+    #: Whether ``align_detailed`` can return quality diagnostics.
+    has_diagnostics: bool = False
 
     def __init__(self, **options) -> None:
         """Accept (and by default ignore) the CLI's keyword options.
@@ -119,6 +139,27 @@ class AlignerBackend(ABC):
         :class:`sherox.AlignmentError` if the alignment as a whole fails.
         """
 
+    def align_detailed(
+        self,
+        audio: np.ndarray,
+        sample_rate: int,
+        words: list[str],
+        language: str,
+        diagnostics: bool = False,
+    ) -> DetailedAlignment:
+        """Like :meth:`align`, optionally with quality diagnostics.
+
+        Raises :class:`sherox.ConfigError` for what the backend cannot provide.
+        """
+        self.check_support(diagnostics)
+        return DetailedAlignment(words=self.align(audio, sample_rate, words, language))
+
+    @classmethod
+    def check_support(cls, diagnostics: bool) -> None:
+        """Raise :class:`sherox.ConfigError` unless the backend has this output."""
+        if diagnostics and not cls.has_diagnostics:
+            raise ConfigError(f"Alignment backend '{cls.name}' has no quality check.")
+
 
 _BACKENDS: dict[str, str] = {
     "ctc": "sherox.alignment.ctc:CtcOnnxBackend",
@@ -129,8 +170,8 @@ def available_backends() -> list[str]:
     return sorted(_BACKENDS)
 
 
-def get_backend(name: str, **kwargs) -> AlignerBackend:
-    """Instantiate backend ``name`` (imported lazily) with ``kwargs``."""
+def backend_class(name: str) -> type[AlignerBackend]:
+    """The class of backend ``name`` (imported lazily)."""
     try:
         target = _BACKENDS[name]
     except KeyError:
@@ -139,5 +180,9 @@ def get_backend(name: str, **kwargs) -> AlignerBackend:
             f"Available: {', '.join(available_backends())}"
         ) from None
     module_name, cls_name = target.split(":")
-    cls = getattr(importlib.import_module(module_name), cls_name)
-    return cls(**kwargs)
+    return getattr(importlib.import_module(module_name), cls_name)
+
+
+def get_backend(name: str, **kwargs) -> AlignerBackend:
+    """Instantiate backend ``name`` with ``kwargs``."""
+    return backend_class(name)(**kwargs)

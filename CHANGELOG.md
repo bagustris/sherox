@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `onnxruntime` with a NumPy Viterbi — no PyTorch. Custom CTC models via
   `--model-dir`. Install with the new optional extra `sherox[align]`. See
   `ALIGN_MODEL.md`.
+- `sherox.align --quality-check [{warn,fail}]`: checks the transcript against what
+  the acoustic model hears without it (#21). Adds a `diagnostics` object to the
+  JSON with suspected omissions, substitutions and speech missing from the
+  transcript, unsupported characters, and hints on uncertain boundaries; `fail`
+  exits 1 and writes nothing unless the verdict is `ok`. `ctc` backend only.
+  Without the option the output is unchanged.
+- `benchmark/benchmark_align.py`: word boundary error and mismatch detection on
+  hand-labelled TIMIT data. Results are in `ALIGN_MODEL.md`.
 - `sherox.align --language ja`: Japanese forced alignment with a hiragana
   wav2vec2 CTC model (auto-downloaded, ~317 MB). Unspaced text is segmented
   into words, and kanji, katakana, numbers and dates are converted to their
@@ -47,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vectors), `/predict/audio` and `/health` (#20).
 
 ### Changed
+- `sherox.align` downloads the English model from a pinned revision.
 - Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja
   export, which uses TDT and `decoder_state_dim`); `uv.lock` updated to 2.0.4.
 - Model archive downloads are now serialized per archive with a lock file

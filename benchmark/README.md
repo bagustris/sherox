@@ -11,6 +11,7 @@ Tools for evaluating live-asr-sherpa models on accuracy, speed, and composite sc
 | [`benchmark_jvnv.py`](#benchmark_jvnvpy--japanese-jvnv-emotional-speech) | [JVNV v1](https://ss-takashi.sakura.ne.jp/corpus/jvnv/) (local) | Japanese | KER / CER |
 | [`benchmark_jsut.py`](#benchmark_jsutpy--japanese-jsut-basic5000) | [JSUT Basic5000](https://huggingface.co/datasets/japanese-asr/ja_asr.jsut_basic5000) (HuggingFace) | Japanese | KER / CER |
 | [`benchmark_jvs.py`](#benchmark_jvspy--japanese-jvs-corpus) | [JVS corpus](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus) (local) | Japanese | KER / CER |
+| [`benchmark_align.py`](#benchmark_alignpy--forced-alignment-timit) | [TIMIT sample](https://www.nltk.org/nltk_data/) (local) | English | Boundary error (ms), mismatch-detection F1 |
 | [`bench_resample.py`](#bench_resamplepy--resampler-quality) | Synthetic signal | — | SNR / passband ripple |
 | [`update_asr_leaderboard_jp.py`](#updating-the-japanese-asr-leaderboard) | — | Japanese | Regenerates [`ASR_LEADERBOARD_JP.md`](ASR_LEADERBOARD_JP.md) |
 
@@ -430,6 +431,28 @@ python benchmark/benchmark_jvs.py --jvs-dir /data/jvs_ver1 --offline \
 | `--max-utts N` | all | Limit to first N utterances |
 | `--verbose` | off | Print REF/HYP per utterance |
 | `--output FILE` | — | Save full results to JSON |
+
+---
+
+## benchmark_align.py — Forced Alignment (TIMIT)
+
+Compares `sherox.align` with hand-set word boundaries, and measures how well
+`--quality-check` finds wrong transcripts. The free TIMIT sample (160 sentences,
+16 speakers; CC BY-NC-SA) is enough:
+
+```bash
+pip install -e '.[align]'
+curl -LO https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/corpora/timit.zip
+unzip timit.zip
+
+python benchmark/benchmark_align.py boundaries --timit timit
+python benchmark/benchmark_align.py mismatch --timit timit --split dev
+```
+
+`mismatch` removes, adds or replaces one word per sentence, and compares the check
+with a threshold on the mean word score. Tune thresholds only on `--split dev`; the
+default `test` speakers are held out. Results are in
+[`ALIGN_MODEL.md`](../ALIGN_MODEL.md#evaluation).
 
 ---
 
