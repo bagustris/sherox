@@ -21,11 +21,16 @@ sherox.align --wav audio.wav --transcript transcript.txt \
              --language ja --output alignment.json
 ```
 
-To also check whether the transcript matches the audio (see
-[Quality check](#quality-check---quality-check)):
+Two options add detail to the output:
 
 ```bash
+# Does the transcript match the audio?
 sherox.align --wav audio.wav --transcript transcript.txt --quality-check
+
+# Times inside each word: letters/kana, Japanese morae, English phones
+sherox.align --wav audio.wav --transcript transcript.txt --language ja --units mora
+pip install 'sherox[align-phone]'  # pocketsphinx
+sherox.align --wav audio.wav --transcript transcript.txt --backend pocketsphinx --units phone
 ```
 
 Without `--output` the JSON is printed to stdout (logs go to stderr, so the
@@ -36,12 +41,14 @@ stream stays valid JSON). Exit code is `1` on any runtime error (nothing is writ
 | `--backend` | Engine | Extra dependency | Status |
 |-------------|--------|------------------|--------|
 | `ctc` (default) | Character-level CTC Viterbi over an ONNX acoustic model, run with `onnxruntime` | `sherox[align]` | Implemented |
+| `pocketsphinx` | English word and phone alignment with [PocketSphinx](https://github.com/cmusphinx/pocketsphinx) (one hidden Markov model per phone) | `sherox[align-phone]` | Implemented |
 
 Alignment engines sit behind a small interface
 (`sherox/alignment/base.py::AlignerBackend`). To add one (e.g. WhisperX or
 Montreal Forced Aligner), subclass it, implement `align(audio, sample_rate,
 words, language)` and register `"name": "module:Class"` in `_BACKENDS`.
-Diagnostics are optional: set `has_diagnostics` and override `align_detailed`.
+Units and diagnostics are optional: set `unit_types` / `has_diagnostics` and
+override `align_detailed`.
 The CLI passes `model_dir`, `device`, `num_threads` and `language` as keyword
 arguments to the constructor; the base class accepts and ignores them, so an
 align-only backend works unchanged. Backends are imported lazily, so heavyweight dependencies (PyTorch, WhisperX,
@@ -58,8 +65,10 @@ not change when a backend is added.
 |-------|----------|------|----------|
 | `wav2vec2-base-960h` (int8 ONNX, [Xenova export](https://huggingface.co/Xenova/wav2vec2-base-960h)) | `en` | ~95 MB | `~/.cache/sherox/models/wav2vec2-base-960h-onnx` (auto-downloaded on first use; override the cache root with `SHEROX_CACHE_DIR`) |
 | `wav2vec2-japanese-hiragana` (ONNX, [juujika export](https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx), pinned revision) | `ja` | ~317 MB | `~/.cache/sherox/models/wav2vec2-japanese-hiragana-onnx` (same) |
+| `en-us` (inside the `pocketsphinx` package, with the CMU pronouncing dictionary; BSD licence) | `en` | ~30 MB | installed with `sherox[align-phone]` |
 
 Both downloads are pinned to a revision. `wav2vec2-base-960h` is Apache-2.0.
+The `model` field of the output names the model, including the PocketSphinx version.
 
 `--language` selects the model; languages other than **English and Japanese**
 are rejected with an error. The Japanese model's repository has no model card
@@ -126,9 +135,9 @@ takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
 }
 ```
 
-- Every key above is always present; missing values are `null`. `diagnostics` is
-  added only by `--quality-check`, with its own `version`; the other fields do not
-  change.
+- Every key above is always present; missing values are `null`. `units` and
+  `diagnostics` are added only by `--units` and `--quality-check`, each with its
+  own `version`; the other fields do not change.
 - `words` has exactly one record per whitespace-separated transcript word (for
   Japanese: per segmented word), in transcript order. `word` is the original token **including punctuation and
   casing**. Whitespace in the transcript is normalised to single spaces
@@ -145,6 +154,60 @@ takes any list of words; `sherox.alignment.japanese.segment(text)` makes one.
 - **Failures** (missing/unreadable audio, empty transcript, transcript longer
   than the audio can support, unsupported language, missing model, missing
   `onnxruntime`) abort with exit code 1 and an `[error]` message on stderr.
+
+## Units (`--units`)
+
+| `type` | Backend | `notation` | `timing` | What it is |
+|--------|---------|------------|----------|------------|
+| `token` | `ctc` | `grapheme` or `kana` | `emission` | The characters the acoustic model emits. Letters are **not** phones |
+| `mora` | `ctc`, Japanese only | `kana` | `emission` | Kana grouped into morae: きゃ and ふぁ are one; っ, ん, ー and the second kana of a long vowel are one each |
+| `phone` | `pocketsphinx`, English only | `arpabet` | `segment` | Phones of the pronunciation in the CMU dictionary, without stress |
+
+`timing` matters. **`emission`** is where a CTC model outputs the symbol: a spike
+of often only one frame (20 ms), with gaps between units. It shows order and
+approximate position, not how long a sound lasts. **`segment`** estimates where
+the sound starts and ends; phones follow each other without gaps in a word.
+sherox does not divide a letter or mora into phones, and there is no phone output
+for Japanese: that needs a documented Japanese phone model.
+
+```json
+"units": {
+  "version": 1, "type": "mora", "notation": "kana", "timing": "emission",
+  "num_units": 17, "num_unaligned": 0,
+  "words": [
+    {"index": 3, "word": "母", "spoken": "はは", "source": "dictionary", "ambiguous": true, "coverage": 1.0,
+     "units": [
+       {"unit": "は", "offset": null, "start": 2.042, "end": 2.062, "score": 1.0, "status": "aligned"},
+       {"unit": "は", "offset": null, "start": 2.163, "end": 2.183, "score": 1.0, "status": "aligned"}
+     ]}
+  ]
+}
+```
+
+- `units.words` has one record per entry of the top-level `words`, with the same `index`.
+- `spoken` is what was aligned. `source` is `"spelling"` if that is the word as
+  written, `"dictionary"` if it is a predicted reading or pronunciation (which can
+  be wrong), and `null` if there is nothing to align.
+- `ambiguous`: the dictionary has other readings (何: なに/なん), or the reading
+  depends on a counter (3時). For Japanese the reading comes from the context; for
+  English the pronunciation that fits the audio best is used.
+- `offset`: position of the unit in `word`, in Unicode characters; `null` if
+  `source` is `"dictionary"`.
+- A unit with characters the model lacks is listed as `"unaligned"` with `null`
+  times. `coverage` is the share of aligned units. An English word that is not in
+  the CMU dictionary has no units and is itself `unaligned`.
+- PocketSphinx gives no confidence: its `score`s are `null`.
+
+Example: highlight each mora while the audio plays.
+
+```python
+data = json.load(open("alignment.json"))
+morae = [u for w in data["units"]["words"] for u in w["units"] if u["status"] == "aligned"]
+now = [u["unit"] for u in morae if u["start"] <= player.time][-1:]
+```
+
+These are times of the *expected* sounds. They say nothing about how well they were
+pronounced, and neither `score` nor `--quality-check` is a pronunciation score.
 
 ## Quality check (`--quality-check`)
 
@@ -207,17 +270,23 @@ TIMIT sentences, it flagged 29%.
 
 Measured with [`benchmark/benchmark_align.py`](benchmark/README.md#benchmark_alignpy--forced-alignment-timit)
 on the free TIMIT sample: 160 sentences read by 16 American English speakers, with
-word boundaries set by hand.
+word and phone boundaries set by hand.
 
-**Boundaries** (absolute error; 1394 words, all aligned):
+**Boundaries** (absolute error; 1394 words, all aligned, 5011 phones):
 
 | | mean | median | ≤ 20 ms | ≤ 50 ms | ≤ 100 ms |
 |---|---|---|---|---|---|
 | `ctc`, word start | 54 ms | 53 ms | 18.1% | 47.8% | 91.8% |
 | `ctc`, word end | 44 ms | 36 ms | 31.1% | 66.1% | 92.1% |
+| `pocketsphinx`, word start | 25 ms | 15 ms | 59.8% | 88.7% | 95.8% |
+| `pocketsphinx`, word end | 23 ms | 13 ms | 63.9% | 89.2% | 96.3% |
+| `pocketsphinx`, phone start | 18 ms | 12 ms | 71.1% | 94.8% | 98.7% |
+| `pocketsphinx`, phone end | 16 ms | 12 ms | 73.3% | 96.0% | 99.0% |
 
-Words typically start about 50 ms late and end about 35 ms early, because the model
-emits its symbols in spikes.
+Phones are compared where the dictionary and the annotator agree on the phone
+(92.2%). For English the `pocketsphinx` word times are closer to the hand-set ones;
+`ctc` words typically start about 50 ms late and end about 35 ms early, because the
+model emits its symbols in spikes.
 
 **Mismatch detection.** One word per sentence was removed, added or replaced. The
 thresholds were chosen on 8 speakers (dev). These are the results on the other 8
@@ -231,15 +300,20 @@ measured twice: a first run, before some bugs were fixed, gave an F1 of 94.3%.
 
 Found: 82.8% of removed, 93.8% of added and 96.9% of replaced words.
 
-**Not evaluated:** Japanese boundaries and mismatch detection (no
+**Not evaluated:** Japanese boundaries, morae and mismatch detection (no
 hand-labelled Japanese data was available; six recordings were only checked by
 hand), spontaneous, noisy, child or learner speech, and pronunciation assessment.
-The thresholds were chosen for the default English model; with another
+The training data of the PocketSphinx model is not documented, so it may include
+TIMIT. The thresholds were chosen for the default English model; with another
 `--model-dir`, check them on your own data.
 
 ## Limitations
 
-- **Resolution** is one model frame, ~20 ms.
+- **Resolution** is one model frame, ~20 ms (`pocketsphinx`: 10 ms).
+- **`pocketsphinx`** knows US English pronunciations only. Words outside its
+  dictionary are `unaligned`, and the words next to them may absorb their audio. It
+  rejects some wrong transcripts with an error, but not reliably: check them with
+  the `ctc` backend. A 6-minute recording took 23 s on one CPU core.
 - **Long audio.** Inference runs in 20 s windows (2 s of context each side), so
   memory stays flat: on CPU a 5-minute file aligned in ~18 s using ~1.3 GB
   RSS. Each window sees only ±2 s of context rather than the whole file, so

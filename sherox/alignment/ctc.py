@@ -35,7 +35,10 @@ from .base import (
     STATUS_UNALIGNED,
     AlignerBackend,
     DetailedAlignment,
+    UnitAlignment,
+    UnitTier,
     WordAlignment,
+    WordUnits,
 )
 
 DEFAULT_MODEL_NAME = "wav2vec2-base-960h-onnx"
@@ -297,6 +300,7 @@ class _Token:
 
     text: str
     id: Optional[int]                   # None if the model has no such token
+    offset: Optional[int] = None        # position in the word as written
     span: Optional[tuple[int, int, float]] = None   # see ctc_forced_align
 
 
@@ -308,12 +312,36 @@ def _is_spoken(ch: str) -> bool:
     return category[0] in "LN" or category == "Sc" or ch in "%‰&@#°+=±×÷−"
 
 
+def _offsets(word: str, spoken: str) -> Optional[list[int]]:
+    """Position in ``word`` of each character of ``spoken``.
+
+    ``None`` if ``spoken`` is not ``word`` in other characters (NFKC, hiragana)
+    but a reading of it.
+    """
+    def nfkc(text: str) -> str:
+        return unicodedata.normalize("NFKC", text)
+
+    # Characters that combine into one (e + ´, ｶ + ﾞ) count at the position of the first.
+    clusters: list[tuple[int, str]] = []
+    for i, ch in enumerate(word):
+        if clusters and nfkc(clusters[-1][1] + ch) != nfkc(clusters[-1][1]) + nfkc(ch):
+            clusters[-1] = (clusters[-1][0], clusters[-1][1] + ch)
+        else:
+            clusters.append((i, ch))
+    chars = [(i, c) for i, cluster in clusters for c in nfkc(cluster)]
+    text = "".join(c for _, c in chars)
+    if spoken in (text, japanese.to_hiragana(text)):
+        return [i for i, _ in chars]
+    return None
+
+
 # ── Backend ──────────────────────────────────────────────────────────────────
 
 class CtcOnnxBackend(AlignerBackend):
     """Character-level CTC forced alignment with an ONNX acoustic model."""
 
     name = "ctc"
+    unit_types = ("token", "mora")
     has_diagnostics = True
 
     def __init__(
@@ -415,17 +443,19 @@ class CtcOnnxBackend(AlignerBackend):
         Punctuation and out-of-vocabulary characters are skipped (the original
         word, punctuation included, is still reported in the output).
         """
-        return [t.id for t in self._tokens(word) if t.id is not None]
+        return [t.id for t in self._tokens(word, word) if t.id is not None]
 
-    def _tokens(self, spoken: str) -> list[_Token]:
+    def _tokens(self, word: str, spoken: str) -> list[_Token]:
         """The characters of ``spoken`` except punctuation the model can't emit."""
+        spoken = unicodedata.normalize("NFKC", spoken)
+        offsets = _offsets(word, spoken) or [None] * len(spoken)
         tokens = []
-        for ch in unicodedata.normalize("NFKC", spoken):
+        for ch, offset in zip(spoken, offsets):
             variant = next((v for v in (ch, ch.upper(), ch.lower()) if v in self._char_ids), None)
             if variant is not None:
-                tokens.append(_Token(variant, self._char_ids[variant]))
+                tokens.append(_Token(variant, self._char_ids[variant], offset))
             elif _is_spoken(ch):
-                tokens.append(_Token(ch, None))
+                tokens.append(_Token(ch, None, offset))
         return tokens
 
     def _reads_kana(self, language: str) -> bool:
@@ -507,6 +537,7 @@ class CtcOnnxBackend(AlignerBackend):
         sample_rate: int,
         words: list[str],
         language: str,
+        units: Optional[str] = None,
         diagnostics: bool = False,
     ) -> DetailedAlignment:
         if self.languages is not None and normalize_language(language) not in self.languages:
@@ -514,13 +545,16 @@ class CtcOnnxBackend(AlignerBackend):
                 f"Language '{language}' is not supported by the loaded alignment "
                 f"model '{self.model_name}' ({', '.join(sorted(self.languages))})."
             )
-        self.check_support(diagnostics)
+        self.check_support(units, diagnostics)
+        if units == "mora" and not self._reads_kana(language):
+            raise ConfigError("Mora units need language 'ja' and a model that emits kana.")
         if sample_rate != _SAMPLE_RATE:
             raise AlignmentError(f"Expected {_SAMPLE_RATE} Hz audio, got {sample_rate} Hz")
         if audio.size < _MIN_SAMPLES:
             raise AlignmentError("Audio is too short to align (< 25 ms).")
 
-        tokens = [self._tokens(spoken) for spoken in self._spoken_forms(words, language)]
+        tokens = [self._tokens(w, spoken)
+                  for w, spoken in zip(words, self._spoken_forms(words, language))]
         # Build the label sequence, remembering which token each label belongs to.
         labels: list[int] = []
         owner: list[Optional[_Token]] = []      # None for delimiters
@@ -564,11 +598,43 @@ class CtcOnnxBackend(AlignerBackend):
         return DetailedAlignment(
             words=[WordAlignment(index=i, word=w, **timing(tokens[i]))
                    for i, w in enumerate(words)],
+            units=self._unit_tier(units, words, tokens, language, timing) if units else None,
             diagnostics=self._diagnose(words, tokens, log_probs, timing, to_seconds, language)
             if diagnostics else None,
         )
 
-    # -- diagnostics ----------------------------------------------------
+    # -- optional outputs ----------------------------------------------------
+
+    def _unit_tier(self, unit_type, words, tokens, language, timing) -> UnitTier:
+        kana = self._reads_kana(language)
+        tier = UnitTier(type=unit_type, notation="kana" if kana else "grapheme",
+                        timing="emission")
+        for i, (word, word_tokens) in enumerate(zip(words, tokens)):
+            groups: list[list[_Token]] = []
+            starts = (japanese.mora_starts([t.text for t in word_tokens])
+                      if unit_type == "mora" else [True] * len(word_tokens))
+            for token, is_start in zip(word_tokens, starts):
+                if is_start:
+                    groups.append([])
+                groups[-1].append(token)
+            from_spelling = all(t.offset is not None for t in word_tokens)
+            tier.words.append(WordUnits(
+                index=i,
+                word=word,
+                spoken="".join(t.text for t in word_tokens),
+                source=None if not word_tokens else "spelling" if from_spelling else "dictionary",
+                ambiguous=kana and not from_spelling and japanese.has_other_readings(word),
+                units=[
+                    UnitAlignment(
+                        unit="".join(t.text for t in group),
+                        offset=group[0].offset,
+                        # A unit the model knows only a part of gets no time.
+                        **timing(group if all(t.id is not None for t in group) else []),
+                    )
+                    for group in groups
+                ],
+            ))
+        return tier
 
     def _diagnose(
         self, words, tokens, log_probs, timing, to_seconds, language

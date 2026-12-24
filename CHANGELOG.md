@@ -27,9 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON with suspected omissions, substitutions and speech missing from the
   transcript, unsupported characters, and hints on uncertain boundaries; `fail`
   exits 1 and writes nothing unless the verdict is `ok`. `ctc` backend only.
-  Without the option the output is unchanged.
-- `benchmark/benchmark_align.py`: word boundary error and mismatch detection on
-  hand-labelled TIMIT data. Results are in `ALIGN_MODEL.md`.
+- `sherox.align --units {token,mora,phone}`: adds times for units inside each word
+  as a `units` object (#22): letters or kana, Japanese morae, or English phones.
+  Phones need the new `--backend pocketsphinx` (extra `sherox[align-phone]`),
+  which also gives closer English word boundaries. Without these options the
+  output is unchanged.
+- `benchmark/benchmark_align.py`: word and phone boundary error and mismatch
+  detection on hand-labelled TIMIT data. Results are in `ALIGN_MODEL.md`.
 - `sherox.align --language ja`: Japanese forced alignment with a hiragana
   wav2vec2 CTC model (auto-downloaded, ~317 MB). Unspaced text is segmented
   into words, and kanji, katakana, numbers and dates are converted to their

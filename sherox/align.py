@@ -20,6 +20,11 @@ Usage:
     # Check whether the transcript matches the audio ("fail" exits with an error):
     sherox.align --wav audio.wav --transcript t.txt --quality-check
 
+    # Add finer units: tokens, Japanese morae, or English phones
+    # (pip install 'sherox[align-phone]'):
+    sherox.align --wav audio.wav --transcript t.txt --language ja --units mora
+    sherox.align --wav audio.wav --transcript t.txt --backend pocketsphinx --units phone
+
 Requires the optional ``align`` extra (``pip install 'sherox[align]'``).
 The JSON schema is documented in ALIGN_MODEL.md.  Logs go to stderr so that
 stdout carries only JSON when ``--output`` is omitted.
@@ -36,6 +41,7 @@ from rich.text import Text
 
 from . import AlignmentError, AudioError, ConfigError, SherpaError
 from .alignment import (
+    UNIT_TYPES,
     AlignmentResult,
     DetailedAlignment,
     available_backends,
@@ -97,6 +103,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Alignment backend",
     )
     parser.add_argument(
+        "--units", default=None, choices=UNIT_TYPES,
+        help="Also output the units inside each word: token (what the model "
+             "emits: letters or kana) or mora (Japanese) with the ctc backend, "
+             "phone (English) with the pocketsphinx backend",
+    )
+    parser.add_argument(
         "--quality-check", nargs="?", default="off", const="warn",
         choices=["off", "warn", "fail"],
         help="Also output diagnostics on how well the transcript matches the "
@@ -156,7 +168,9 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
     check = args.quality_check != "off"
     is_japanese = japanese.is_japanese(args.language)
     # Before any model is downloaded:
-    backend_class(args.backend).check_support(check)
+    backend_class(args.backend).check_support(args.units, check)
+    if args.units == "mora" and not is_japanese:
+        _error(f"--units mora is only available for Japanese, not '{args.language}'")
     segment = is_japanese and not args.pretokenized
     transcript = load_transcript(args.transcript, unwrap_japanese=segment)
     audio = load_audio(args.wav)
@@ -173,9 +187,9 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
     )
     _info(f"Aligning {len(words)} words ({audio.size / _SAMPLE_RATE:.1f}s) "
           f"with backend '{backend.name}' on {args.device}…")
-    if check:
+    if args.units or check:
         detailed = backend.align_detailed(
-            audio, _SAMPLE_RATE, words, args.language, diagnostics=True)
+            audio, _SAMPLE_RATE, words, args.language, units=args.units, diagnostics=check)
     else:
         detailed = DetailedAlignment(
             backend.align(audio, _SAMPLE_RATE, words, args.language))
@@ -192,6 +206,7 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
         sample_rate=_SAMPLE_RATE,
         transcript=transcript,
         words=detailed.words,
+        units=detailed.units,
         diagnostics=detailed.diagnostics,
     )
 
@@ -217,9 +232,11 @@ def _main_impl() -> None:
         raise
     if result.num_unaligned:
         missed = [w.word for w in result.words if w.status != "aligned"]
+        reason = ("not in the dictionary" if result.backend == "pocketsphinx"
+                  else "no vocabulary characters")
         _warn(
             f"{result.num_unaligned} of {len(result.words)} words could not be "
-            f"aligned (no vocabulary characters): {', '.join(missed[:10])}"
+            f"aligned ({reason}): {', '.join(missed[:10])}"
             + (" …" if len(missed) > 10 else "")
             + ". They are kept in the output with status 'unaligned'."
         )

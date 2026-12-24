@@ -436,16 +436,17 @@ python benchmark/benchmark_jvs.py --jvs-dir /data/jvs_ver1 --offline \
 
 ## benchmark_align.py — Forced Alignment (TIMIT)
 
-Compares `sherox.align` with hand-set word boundaries, and measures how well
-`--quality-check` finds wrong transcripts. The free TIMIT sample (160 sentences,
-16 speakers; CC BY-NC-SA) is enough:
+Compares `sherox.align` with hand-set word and phone boundaries, and measures how
+well `--quality-check` finds wrong transcripts. The free TIMIT sample (160
+sentences, 16 speakers; CC BY-NC-SA) is enough:
 
 ```bash
-pip install -e '.[align]'
+pip install -e '.[align,align-phone]'
 curl -LO https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/corpora/timit.zip
 unzip timit.zip
 
 python benchmark/benchmark_align.py boundaries --timit timit
+python benchmark/benchmark_align.py boundaries --timit timit --backend pocketsphinx
 python benchmark/benchmark_align.py mismatch --timit timit --split dev
 ```
 

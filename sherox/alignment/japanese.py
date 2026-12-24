@@ -4,7 +4,7 @@ Japanese is written without spaces and mostly in kanji, while the default
 Japanese model emits hiragana.  :func:`segment` splits a transcript into words
 and :func:`readings` gives the hiragana of each word; both use ``fugashi`` with
 the ``unidic-lite`` dictionary (optional extra ``align-ja``), imported lazily.
-:func:`sound_variants` works on kana and needs no dictionary.
+:func:`mora_starts` and :func:`sound_variants` work on kana and need no dictionary.
 """
 from __future__ import annotations
 
@@ -256,6 +256,25 @@ def readings(words: list[str], keep_katakana: bool = False) -> list[str]:
             for w, reading, kana in zip(plain, out, kana_only)]
 
 
+def has_other_readings(word: str) -> bool:
+    """Whether the reading of ``word`` was a choice between several.
+
+    True if the dictionary knows another reading for the same division into
+    tokens (何, 日本, 明日), or if there are digits, whose reading depends on the
+    counter.  Other divisions (東京 as 東 + 京) are nearly always wrong and ignored.
+    """
+    text = _plain(word)
+    if not _MAY_HAVE_READING_RE.search(text):
+        return False
+    if re.search("[0-9]", text):
+        return True
+    paths = [[(t.surface, to_hiragana(t.feature.kana or "")) for t in path]
+             for path in _require_tagger().nbestToNodeList(text, 10)]
+    best = paths[0]
+    return any(path != best and [t[0] for t in path] == [t[0] for t in best]
+               for path in paths[1:])
+
+
 # ── Kana ─────────────────────────────────────────────────────────────────────
 
 _SMALL_VOWELS = set("ぁぃぅぇぉ")
@@ -272,6 +291,29 @@ def _vowel(ch: str) -> str:
     if ch == "ー" or ch in _NO_VOWEL or not is_kana(ch):
         return ""
     return unicodedata.name(ch)[-1]         # "HIRAGANA LETTER SMALL YA" → "A"
+
+
+def mora_starts(chars: list[str]) -> list[bool]:
+    """Whether each character starts a mora.
+
+    きゃ, ふぁ and てぃ are one mora; っ, ん and ー are one each, and so is a small
+    vowel that only lengthens the one before it (ねぇ).  A run of characters that
+    are not kana counts as one unit.
+    """
+    kana = [to_hiragana(c) for c in chars]
+    starts = []
+    for i, c in enumerate(kana):
+        before = kana[i - 1] if i else ""
+        if not is_kana(c):
+            joins = bool(before) and not is_kana(before)
+        elif c in "ゃゅょゎ":
+            joins = bool(_vowel(before)) and before not in "ゃゅょゎ"
+        elif c in _SMALL_VOWELS:
+            joins = bool(_vowel(before)) and _vowel(before) != _vowel(c)
+        else:
+            joins = False
+        starts.append(not joins)
+    return starts
 
 
 def sound_variants(chars: list[str]) -> list[list[str]]:
