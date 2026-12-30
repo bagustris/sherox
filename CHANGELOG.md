@@ -101,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sherox.tts --lang deu`, `fra`, `spa` and `ind` stop with an error that names the
   Supertonic voice to use. sherpa-onnx 2.0 removed espeak-ng, without which these voices
   make no sound.
+- `sherox[server]` needs Pydantic 2.4 or newer; `sherox.tts_server` cannot use older versions.
 - `sherox[tts-ja]` installs `piper-plus` 1.x; `sherox.tts` cannot use 2.x.
 - Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja
   export, which uses TDT and `decoder_state_dim`); `uv.lock` updated to 2.0.4.

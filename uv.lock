@@ -2301,6 +2301,7 @@ dev = [
     { name = "httpx" },
     { name = "onnxruntime" },
     { name = "opensmile" },
+    { name = "pydantic" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "python-multipart" },
@@ -2321,6 +2322,7 @@ predict-audio = [
 server = [
     { name = "aiofiles" },
     { name = "fastapi" },
+    { name = "pydantic" },
     { name = "python-multipart" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -2354,6 +2356,8 @@ requires-dist = [
     { name = "piper-plus", marker = "extra == 'tts-ja'", specifier = "<2" },
     { name = "pocketsphinx", marker = "python_full_version == '3.12.*' and extra == 'align-phone'", specifier = ">=5.0.4,<5.1" },
     { name = "pocketsphinx", marker = "python_full_version != '3.12.*' and extra == 'align-phone'", specifier = ">=5.0.4" },
+    { name = "pydantic", marker = "extra == 'dev'", specifier = ">=2.4" },
+    { name = "pydantic", marker = "extra == 'server'", specifier = ">=2.4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-cov", marker = "extra == 'dev'" },
     { name = "python-multipart", marker = "extra == 'dev'", specifier = ">=0.0.12" },
