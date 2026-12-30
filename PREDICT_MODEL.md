@@ -302,6 +302,14 @@ Other models may work if they can be exported to this format, but are untested.
 With `knn` and `knn_reg`, single predictions can differ from native ones when
 several training samples are exactly equally far away, e.g. duplicates.
 
+These figures are from one run with real speech. In addition, a
+[CI job](.github/workflows/interop.yml) runs for every change to `sherox.predict`:
+the pinned Nkululeko commit named there trains all of these model types on synthetic
+data and exports them, together with variants (two classes, class weights, a tuned
+model) and two whole experiments from audio files. `sherox.predict` must then give
+the predictions of Nkululeko within the tolerance in the manifest. To run it on your
+computer, see `interop/`.
+
 ### Audio input
 
 Checked on 2026-12-24 with openSMILE 2.6.0 and the same Nkululeko commit: models
