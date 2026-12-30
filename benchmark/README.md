@@ -11,7 +11,7 @@ Tools for evaluating live-asr-sherpa models on accuracy, speed, and composite sc
 | [`benchmark_jvnv.py`](#benchmark_jvnvpy--japanese-jvnv-emotional-speech) | [JVNV v1](https://ss-takashi.sakura.ne.jp/corpus/jvnv/) (local) | Japanese | KER / CER |
 | [`benchmark_jsut.py`](#benchmark_jsutpy--japanese-jsut-basic5000) | [JSUT Basic5000](https://huggingface.co/datasets/japanese-asr/ja_asr.jsut_basic5000) (HuggingFace) | Japanese | KER / CER |
 | [`benchmark_jvs.py`](#benchmark_jvspy--japanese-jvs-corpus) | [JVS corpus](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus) (local) | Japanese | KER / CER |
-| [`benchmark_align.py`](#benchmark_alignpy--forced-alignment-timit) | [TIMIT sample](https://www.nltk.org/nltk_data/), Common Voice + [VoxCommunis](https://huggingface.co/datasets/pacscilab/VoxCommunis) (local) | English, Indonesian | Boundary error (ms), mismatch-detection F1 |
+| [`benchmark_align.py`](#benchmark_alignpy--forced-alignment-timit) | [TIMIT sample](https://www.nltk.org/nltk_data/), [WildPhonemes](https://doi.org/10.5281/zenodo.24484757), Common Voice + [VoxCommunis](https://huggingface.co/datasets/pacscilab/VoxCommunis) (local) | English, Japanese, Indonesian | Boundary error (ms), mismatch-detection F1 |
 | [`benchmark_tts.py`](#benchmark_ttspy--english-voices) | Built-in sentences | English | WER of a recogniser, terms heard |
 | [`bench_resample.py`](#bench_resamplepy--resampler-quality) | Synthetic signal | — | SNR / passband ripple |
 | [`update_asr_leaderboard_jp.py`](#updating-the-japanese-asr-leaderboard) | — | Japanese | Regenerates [`ASR_LEADERBOARD_JP.md`](ASR_LEADERBOARD_JP.md) |
@@ -455,6 +455,31 @@ python benchmark/benchmark_align.py mismatch --timit timit --split dev
 with a threshold on the mean word score. Tune thresholds only on `--split dev`; the
 default `test` speakers are held out. Results are in
 [`ALIGN_MODEL.md`](../ALIGN_MODEL.md#evaluation).
+
+For Japanese, WildPhonemes has recordings from Common Voice whose word edges people
+have checked and corrected (82 speakers, one recording each; ~190 MB with all 14
+languages; CC0 according to its README, CC BY 4.0 according to Zenodo):
+
+```bash
+pip install -e '.[align-ja]'
+curl -fL -o WildPhonemes.zip 'https://zenodo.org/records/24484757/files/WildPhonemes_v1.0.0.zip?download=1'
+echo '78257b06e6699732c6ebdae6e8d55a2b  WildPhonemes.zip' | md5sum -c
+unzip -q WildPhonemes.zip
+
+ARGS="--wildphonemes WildPhonemes_v1.0.0 --language ja"
+python benchmark/benchmark_align.py boundaries $ARGS
+python benchmark/benchmark_align.py morae $ARGS
+python benchmark/benchmark_align.py mismatch $ARGS
+```
+
+The results in `ALIGN_MODEL.md` are those with `--min-clip 27300000` (see below), and
+"all" there is `--split test` and `--split dev` together: no threshold was chosen on them.
+
+- `boundaries` aligns the words of WildPhonemes, which are short and written in kana.
+- `morae` aligns the sentence as `sherox.align` splits it. Its words are longer (教室に for
+  キョーシツ + ニ), so many of the corrected edges are inside them, between two morae.
+- The times of the phones inside a word come from an aligner, and are not used.
+- If Zenodo answers with an error (429), wait a minute; `curl -f` then saves no file.
 
 We know of no free hand-labelled corpus for Indonesian. `--common-voice` compares with
 the word boundaries that the Montreal Forced Aligner set for VoxCommunis (both
