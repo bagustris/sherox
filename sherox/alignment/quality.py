@@ -28,8 +28,10 @@ VERDICT_MISMATCH = "mismatch"
 
 OMISSION = "omission"               # in the transcript, not heard
 SUBSTITUTION = "substitution"       # something else was heard
+_MISMATCHED = {OMISSION, SUBSTITUTION}
 UNSUPPORTED = "unsupported_characters"
 # Hints that the boundaries may be off. They do not change the verdict.
+OTHER_READING = "other_reading"     # another dictionary reading of the word was heard
 NEAR_MISMATCH = "near_mismatch"
 LOW_SCORE = "low_score"
 LONG_GAP = "long_gap"               # a hole between two characters of the word
@@ -116,7 +118,9 @@ class Diagnostics:
         expected = sum(len(w.expected) for w in self.words)
         if not expected:
             return None
-        return sum(w.match_rate * len(w.expected) for w in self.words if w.expected) / expected
+        # Whole characters again: the rates are rounded, and exactly half is a mismatch.
+        heard = sum(round(w.match_rate * len(w.expected)) for w in self.words if w.expected)
+        return heard / expected
 
     @property
     def little_heard(self) -> bool:
@@ -128,7 +132,7 @@ class Diagnostics:
     @property
     def verdict(self) -> str:
         issues = {issue for w in self.words for issue in w.issues}
-        if self.little_heard or self.extra_speech or issues & {OMISSION, SUBSTITUTION}:
+        if self.little_heard or self.extra_speech or issues & _MISMATCHED:
             return VERDICT_MISMATCH
         return VERDICT_INCOMPLETE if UNSUPPORTED in issues else VERDICT_OK
 
@@ -251,15 +255,20 @@ def diagnose(
     log_ratio: np.ndarray,
     to_seconds: Callable[[int], float],
     variants: Optional[Callable[[list[str]], list[list[str]]]] = None,
+    readings: Optional[Callable[[str], set[str]]] = None,
 ) -> Diagnostics:
     """Judge an alignment.
 
     ``log_ratio`` is, per frame, the log-probability of the forced path minus that
     of the best path (0 where they agree).  ``variants`` gives alternative
-    spellings of a token sequence that must not count as differences.
+    spellings of a token sequence that must not count as differences, ``readings``
+    all the readings of a word that are as good as the expected one.
     """
     def sets(tokens: list[str]) -> list[set[str]]:
         return [set(v) for v in zip(*variants(tokens))] if variants else [{t} for t in tokens]
+
+    def same_sound(a: str, b: str) -> bool:
+        return len(a) == len(b) and all(x & y for x, y in zip(sets(list(a)), sets(list(b))))
 
     owner = [i for i, w in enumerate(words) for _ in w.tokens]
     pairs = align_tokens(
@@ -323,14 +332,20 @@ def diagnose(
     for w, tokens in zip(result.words, heard_by):
         if w.expected or tokens:
             w.heard = "".join(heard[j].text for j in sorted(tokens))
+        if readings and w.heard and _MISMATCHED & set(w.issues) and any(
+                same_sound(r, w.heard) for r in readings(w.word)):
+            w.issues = [OTHER_READING, *(i for i in w.issues if i not in _MISMATCHED)]
+            w.match_rate = 1.0
     _mark_neighbours(result, words)
     return result
 
 
 def _allowance(w: WordDiagnostics) -> int:
     """How many characters heard at ``w`` its issues can explain."""
+    # W is だぶりゅー and X is えっくす, longer than any other letter.
     return (SUBSTITUTION in w.issues) * MAX_REPLACEMENT + sum(
-        MAX_PER_LETTER if c.isalpha() else MAX_PER_SYMBOL for c in w.unsupported)
+        MAX_PER_LETTER if c.isalpha() and c not in "WwXx" else MAX_PER_SYMBOL
+        for c in w.unsupported)
 
 
 def _assign_extras(result, heard, extras, heard_by, log_ratio, to_seconds) -> None:
@@ -364,7 +379,7 @@ def _assign_extras(result, heard, extras, heard_by, log_ratio, to_seconds) -> No
 def _mark_neighbours(result, words) -> None:
     """Flag the words next to a mismatch: the wrong part pushes their boundaries."""
     aligned = [i for i, w in enumerate(words) if w.tokens]
-    bad = {i for i in aligned if {OMISSION, SUBSTITUTION} & set(result.words[i].issues)}
+    bad = {i for i in aligned if _MISMATCHED & set(result.words[i].issues)}
     near = set()
     for left, right in zip(aligned, aligned[1:]):
         near |= {left} if right in bad else set()

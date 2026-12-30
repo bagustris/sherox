@@ -58,6 +58,7 @@ _HF_BASE_ID = (
     "https://huggingface.co/nauvalwastaken/wav2vec2-large-xlsr-indonesian-onnx/resolve/"
     "6d496466e44dd1d422fc53a413a39f45a9f66c4a"
 )
+# 8-bit export of vumichien/wav2vec2-large-xlsr-japanese-hiragana (Apache-2.0).
 _HF_BASE_JA = (
     "https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx/resolve/"
     "abf0bd2a4c52bfcb958f2200508100007712cc09"
@@ -330,25 +331,27 @@ def _is_spoken(ch: str) -> bool:
     return category[0] in "LN" or category == "Sc" or ch in "%‰&@#°+=±×÷−"
 
 
+def _nfkc(text: str) -> str:
+    """NFKC without spaces, which it makes of some signs: ´ is a space and an accent."""
+    return unicodedata.normalize("NFC", "".join(unicodedata.normalize("NFKC", text).split()))
+
+
 def _offsets(word: str, spoken: str) -> Optional[list[int]]:
     """Position in ``word`` of each character of ``spoken``.
 
     ``None`` if ``spoken`` is not ``word`` in other characters (NFKC, hiragana)
     but a reading of it.
     """
-    def nfkc(text: str) -> str:
-        return unicodedata.normalize("NFKC", text)
-
     # Characters that combine into one (e + ´, ｶ + ﾞ) count at the position of the first.
     clusters: list[tuple[int, str]] = []
     for i, ch in enumerate(word):
-        if clusters and nfkc(clusters[-1][1] + ch) != nfkc(clusters[-1][1]) + nfkc(ch):
+        if clusters and _nfkc(clusters[-1][1] + ch) != _nfkc(clusters[-1][1]) + _nfkc(ch):
             clusters[-1] = (clusters[-1][0], clusters[-1][1] + ch)
         else:
             clusters.append((i, ch))
-    chars = [(i, c) for i, cluster in clusters for c in nfkc(cluster)]
+    chars = [(i, c) for i, cluster in clusters for c in _nfkc(cluster)]
     text = "".join(c for _, c in chars)
-    if spoken in (text, japanese.to_hiragana(text)):
+    if spoken in (text, japanese.write_out_marks(text), japanese.to_hiragana(text)):
         return [i for i, _ in chars]
     return None
 
@@ -465,7 +468,7 @@ class CtcOnnxBackend(AlignerBackend):
 
     def _tokens(self, word: str, spoken: str) -> list[_Token]:
         """The characters of ``spoken`` except punctuation the model can't emit."""
-        spoken = unicodedata.normalize("NFKC", spoken)
+        spoken = _nfkc(spoken)
         offsets = _offsets(word, spoken) or [None] * len(spoken)
         tokens = []
         for ch, offset in zip(spoken, offsets):
@@ -570,6 +573,8 @@ class CtcOnnxBackend(AlignerBackend):
             raise AlignmentError(f"Expected {_SAMPLE_RATE} Hz audio, got {sample_rate} Hz")
         if audio.size < _MIN_SAMPLES:
             raise AlignmentError("Audio is too short to align (< 25 ms).")
+        if not np.isfinite(audio).all():
+            raise AlignmentError("Audio contains NaN or infinite samples.")
 
         tokens = [self._tokens(w, spoken)
                   for w, spoken in zip(words, self._spoken_forms(words, language))]
@@ -652,6 +657,8 @@ class CtcOnnxBackend(AlignerBackend):
                     for group in groups
                 ],
             ))
+        if kana and any(w.source == "dictionary" for w in tier.words):
+            tier.lexicon = japanese.dictionary_name()
         return tier
 
     def _diagnose(
@@ -685,4 +692,5 @@ class CtcOnnxBackend(AlignerBackend):
             log_ratio,
             to_seconds,
             variants=japanese.sound_variants if self._reads_kana(language) else None,
+            readings=japanese.dictionary_readings if self._reads_kana(language) else None,
         )

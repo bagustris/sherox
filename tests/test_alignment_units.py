@@ -1,5 +1,6 @@
 """Tests for sub-word units: tokens, morae and phones."""
 import json
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,7 @@ from sherox.align import load_audio
 from sherox.alignment import get_backend, japanese, sphinx
 
 from .test_align import DATA, _write_wav
+from .test_alignment_japanese import real_dictionary  # noqa: F401 (fixture)
 from .test_alignment_quality import KANA_VOCAB, _speaking
 
 
@@ -63,6 +65,12 @@ class TestTokens:
             assert tier.words[0].source == "spelling"
             assert [(u.unit, u.offset) for u in tier.words[0].units] == [
                 ("C", 0), ("A", 1), ("F", 2), ("é", 3)]
+        # NFKC makes a space and an accent of ´
+        with patch.dict("sys.modules", {"fugashi": None, "unidic_lite": None}):
+            tier = _units(tmp_path / "face", "はい", ["はい(´・ω・｀)"], "mora", vocab=KANA_VOCAB,
+                          language="ja")
+        assert (tier.words[0].source, tier.lexicon) == ("spelling", None)
+        assert [u.offset for u in tier.words[0].units][:2] == [0, 1]
         word = "ﬁﬂ"                                 # two ligatures, four letters
         tier = _units(tmp_path, "FIFL", [word], "token")
         assert [(u.unit, u.offset) for u in tier.words[0].units] == [
@@ -73,7 +81,8 @@ class TestMorae:
     def _morae(self, tmp_path, heard, words, unit="mora", **readings):
         with patch.object(japanese, "readings",
                           side_effect=lambda ws, **_: [readings.get(w, w) for w in ws]), \
-                patch.object(japanese, "has_other_readings", side_effect=lambda w: w == "今日"):
+                patch.object(japanese, "has_other_readings", side_effect=lambda w: w == "今日"), \
+                patch.object(japanese, "dictionary_name", return_value="unidic"):
             return _units(tmp_path, heard, words, unit, vocab=KANA_VOCAB, language="ja")
 
     @pytest.mark.parametrize("word, morae", [
@@ -97,6 +106,11 @@ class TestMorae:
         ("ねぇ", ["ね", "ぇ"]), ("ふぁん", ["ふぁ", "ん"]), ("てぃー", ["てぃ", "ー"]),
         ("ウィ", ["ウィ"]), ("きゃぁ", ["きゃ", "ぁ"]), ("んっ", ["ん", "っ"]),
         ("ゃ", ["ゃ"]), ("ーゃ", ["ー", "ゃ"]), ("ABを", ["AB", "を"]), ("", []),
+        # A small vowel joins only the kana that it makes a new sound with.
+        ("でしょぅ", ["で", "しょ", "ぅ"]), ("やばぃ", ["や", "ば", "ぃ"]), ("わるぃ", ["わ", "る", "ぃ"]),
+        ("なぁぃ", ["な", "ぁ", "ぃ"]), ("だょ", ["だ", "ょ"]), ("ありがとぅ", ["あ", "り", "が", "とぅ"]),
+        ("クヮルテット", ["クヮ", "ル", "テ", "ッ", "ト"]), ("ヴュー", ["ヴュ", "ー"]),
+        ("ツューヌィ", ["ツュ", "ー", "ヌィ"]), ("つょぃ", ["つ", "ょ", "ぃ"]),
     ])
     def test_mora_starts(self, kana, morae):
         out = []
@@ -111,6 +125,17 @@ class TestMorae:
         assert [u.offset for u in today.units] == [None, None]
         assert (wa.source, wa.ambiguous, wa.units[0].offset) == ("spelling", False, 0)
         assert miru.spoken == "みる"
+        assert tier.lexicon == tier.to_dict()["lexicon"] == "unidic"
+
+    def test_no_lexicon_for_words_in_kana(self, tmp_path):
+        assert self._morae(tmp_path, "みる", ["みる"]).to_dict()["lexicon"] is None
+
+    def test_iteration_marks_have_a_time(self, tmp_path):
+        vocab = {**KANA_VOCAB, "|": 100}
+        tier = _units(tmp_path, "いすず こころ", ["いすゞ", "こゝろ"], "mora", vocab=vocab, language="ja")
+        for word, spoken in zip(tier.words, ("いすず", "こころ")):
+            assert (word.spoken, word.source, word.coverage) == (spoken, "spelling", 1)
+            assert [u.offset for u in word.units] == [0, 1, 2]
 
     def test_katakana_is_its_own_spelling(self, tmp_path):
         tier = self._morae(tmp_path, "らーめん", ["ラーメン"], ラーメン="らーめん")
@@ -136,12 +161,23 @@ class TestAmbiguousReadings:
     @pytest.mark.parametrize("word, ambiguous", [
         ("何", True), ("明日", True), ("日本", True), ("3時", True),
         ("7時", True), ("七時", True), ("10分", True), ("十分", True),
-        ("東京", False), ("学校へ", False), ("カメラ", False), ("ありがとう。", False),
+        ("東京", False), ("学校へ", False), ("カメラ", False), ("ありがとう。", False), ("お茶", False),
     ])
     def test_real_dictionary(self, word, ambiguous):
         pytest.importorskip("fugashi")
         pytest.importorskip("unidic_lite")
         assert japanese.has_other_readings(word) is ambiguous
+
+    @pytest.mark.parametrize("word, readings", [
+        ("昨日", {"きのう", "さくじつ"}), ("「明日」、", {"あす", "あした", "みょうにち"}),
+        ("学校へ", {"がっこうへ"}), ("カメラ", set()), ("3時", set()),
+    ])
+    def test_dictionary_readings(self, real_dictionary, word, readings):
+        found = japanese.dictionary_readings(word)
+        assert found >= readings if readings else not found
+
+    def test_dictionary_name(self, real_dictionary):
+        assert re.fullmatch(r"unidic-lite [\d.]+ \(UniDic [\d.]+\)", japanese.dictionary_name())
 
 
 # ── PocketSphinx ─────────────────────────────────────────────────────────────
@@ -156,7 +192,8 @@ class _Word(list):
 
 DICTIONARY = {"the": "DH AH", "the(2)": "DH IY", "cat": "K AE T", "well": "W EH L",
               "known": "N OW N", "don't": "D OW N T", "<sil>": "SIL",
-              "in": "IH N", "in.": "IH N", "in.(2)": "IH N CH", "a.m.": "EY EH M", "'tis": "T IH Z"}
+              "in": "IH N", "in.": "IH N", "in.(2)": "IH N CH", "a.m.": "EY EH M", "'tis": "T IH Z",
+              "u.s": "Y UW Z", "u.s.": "Y UW EH S", "vs": "V IY EH S", "vs.": "V ER S AH Z"}
 
 
 class TestPocketSphinxBackend:
@@ -185,6 +222,7 @@ class TestPocketSphinxBackend:
             ("The", 0.1, 0.2, None), ("cat!", 0.25, 1.0, None)]     # never past the end
         tier = out.units
         assert (tier.type, tier.notation, tier.timing) == ("phone", "arpabet", "segment")
+        assert tier.lexicon == "cmudict-en-us"
         the, cat = tier.words
         assert [(u.unit, u.start, u.end) for u in the.units] == [
             ("DH", 0.1, 0.13), ("IY", 0.13, 0.2)]
@@ -206,6 +244,7 @@ class TestPocketSphinxBackend:
     @pytest.mark.parametrize("word, entries", [
         ("a.m.", ["a.m."]), ("“a.m.,”", ["a.m."]),
         ("in.", ["in"]),                        # the end of a sentence, not an inch
+        ("U.S.", ["u.s."]), ("(U.S.),", ["u.s."]), ("vs.", ["vs."]), ("vs", ["vs."]),
         ("‘well-known’", ["well", "known"]), ("'cat'", ["cat"]), ("'tis", ["'tis"]),
         ("well-zzyzx", []), ("...", []), ("'", []), ("-", []),
     ])

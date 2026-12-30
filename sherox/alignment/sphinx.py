@@ -31,6 +31,7 @@ from .base import (
 
 _SAMPLE_RATE = 16000
 _FRAME = 0.01                       # seconds
+_LEXICON = "cmudict-en-us"          # its version is that of the package, see model_name
 _ENGLISH = {"en", "eng", "english", "en-us", "en-gb"}
 # The default beams lose correct transcripts of about a minute and more. Without any
 # beam, on the other hand, words are found even in silence.
@@ -94,7 +95,10 @@ class PocketSphinxBackend(AlignerBackend):
         """``text`` as the dictionary spells it: 'tis, but also tea without quotes, a.m."""
         bare = text.strip("'")
         # The period comes last: "in." at the end of a sentence is not the entry for inch.
-        return next((e for e in (text, bare, f"{bare}.") if self._known(e)), None)
+        forms = (text, bare, f"{bare}.")
+        if "." in bare or bare == "vs":     # but "u.s" and "vs" are other words than "u.s.", "vs."
+            forms = forms[::-1]
+        return next((e for e in forms if self._known(e)), None)
 
     def _known(self, entry: str) -> bool:
         # Fillers such as <sil> and [NOISE] are also in the dictionary, but not words.
@@ -166,7 +170,7 @@ class PocketSphinxBackend(AlignerBackend):
 
         duration = audio.size / sample_rate
         aligned = []
-        tier = UnitTier(type="phone", notation="arpabet", timing="segment")
+        tier = UnitTier(type="phone", notation="arpabet", timing="segment", lexicon=_LEXICON)
         for i, (word, word_entries) in enumerate(zip(words, entries)):
             phones = [
                 UnitAlignment(unit=name, start=round(start, 3), end=round(min(end, duration), 3))

@@ -1,6 +1,6 @@
 """Tests for alignment quality diagnostics (no real model required)."""
 import json
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -8,6 +8,7 @@ import pytest
 
 import sherox.align as align_module
 from benchmark_align import (
+    Utterance,
     best_threshold,
     common_voice_split,
     detection_metrics,
@@ -15,12 +16,13 @@ from benchmark_align import (
     load_corpus,
     make_mismatches,
 )
-from sherox import ConfigError
+from sherox import AlignmentError, ConfigError
 from sherox.alignment import ctc, japanese, quality
 from sherox.alignment.quality import align_tokens
 
 from .test_align import FakeBackend, _write_wav
 from .test_alignment_ctc import _emissions, _fake_ort, _make_model_dir
+from .test_alignment_japanese import real_dictionary  # noqa: F401 (fixture)
 
 ENGLISH_VOCAB = {"<pad>": 0, "|": 1, "'": 2,
                  **{c: i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 3)}}
@@ -146,6 +148,27 @@ class TestDiagnose:
         assert d.verdict == "mismatch" and d.heard == ""
         assert "only 0% of the transcript was heard" in d.summary()
 
+    def test_noise(self, tmp_path):
+        be, audio = _speaking(tmp_path, "THE QUICK FOX________")
+        frames = _logits(be)
+        frames[:] = np.random.default_rng(0).normal(size=frames.shape)
+        words = ["the", "quick", "fox"]
+        out = be.align_detailed(audio, 16000, words, "en", diagnostics=True)
+        assert out.diagnostics.verdict == "mismatch" and [w.word for w in out.words] == words
+
+    @pytest.mark.parametrize("sample", [np.nan, np.inf])
+    def test_audio_that_is_not_finite(self, tmp_path, sample):
+        be, audio = _speaking(tmp_path, "THE CAT")
+        audio[5] = sample
+        for words in (["the", "cat"], ["!!"]):
+            with pytest.raises(AlignmentError, match="NaN"):
+                be.align_detailed(audio, 16000, words, "en", diagnostics=True)
+
+    def test_exactly_half_was_heard(self, tmp_path):
+        # 2/3 + 2/3 + 0/2: rates rounded for the output must not add up to more than half.
+        d = _diagnose(tmp_path, "AB_DE_XYXY", "abc def gh")
+        assert d.match_rate == 0.5 and d.verdict == "mismatch"
+
     def test_single_misheard_letters_are_tolerated(self, tmp_path):
         d = _diagnose(tmp_path, "THE QUIK BROWN FOXS", "the quick brown fox")
         assert d.verdict == "ok" and d.extra_speech == []
@@ -259,6 +282,39 @@ class TestJapanese:
         assert _issues(d) == {"YouTubeを": ["unsupported_characters"]}
         assert d.words[0].coverage == 0.125
 
+    @pytest.mark.parametrize("heard, words, spoken", [
+        ("じょーじだぶりゅーぶっしゅ", "ジョージ・ W・ ブッシュ", "だぶりゅー"), ("えっくすせん", "X線", "えっくすせん"),
+    ])
+    def test_long_letter_names_are_not_extra(self, tmp_path, heard, words, spoken):
+        with patch.object(japanese, "readings", side_effect=lambda ws, **_: [
+                {"ジョージ・": "じょーじ", "ブッシュ": "ぶっしゅ", "X線": "Xせん"}.get(w, w) for w in ws]):
+            d = self._run(tmp_path, heard, words)
+        assert d.verdict == "incomplete" and d.extra_speech == []
+        assert spoken in [w.heard for w in d.words]
+
+    @pytest.mark.parametrize("heard, words", [
+        ("さくじつあいました", "昨日 会いました"), ("さくじつ", "昨日"), ("さくじつ", "「昨日」、"),
+        ("こんにちわはれ", "今日は 晴れ"),
+    ])
+    def test_another_dictionary_reading_is_not_an_error(
+            self, tmp_path, real_dictionary, heard, words):
+        d = self._run(tmp_path, heard, words)
+        assert (d.verdict, d.extra_speech, d.match_rate) == ("ok", [], 1.0)
+        assert d.words[0].issues[0] == "other_reading"
+        assert d.to_dict()["issue_counts"]["other_reading"] == 1
+        assert all("near_mismatch" not in w.issues for w in d.words)
+
+    @pytest.mark.parametrize("heard", ["らいねんあいました", "さくばんあいました", "あいました"])
+    def test_a_word_that_is_not_another_reading_is_an_error(
+            self, tmp_path, real_dictionary, heard):
+        d = self._run(tmp_path, heard, "昨日 会いました")
+        assert d.verdict == "mismatch" and "other_reading" not in d.words[0].issues
+
+    def test_partly_latin_words_need_no_dictionary(self, tmp_path):
+        with patch.dict("sys.modules", {"fugashi": None}):
+            d = self._run(tmp_path, "ばななみる", "TVでした みる")
+        assert "substitution" in d.words[0].issues
+
     def test_sound_variants(self):
         def same(a, b):
             va, vb = japanese.sound_variants(list(a)), japanese.sound_variants(list(b))
@@ -331,8 +387,7 @@ def test_backend_that_only_aligns_rejects_the_check():
 
 class TestBenchmark:
     def test_mismatches_change_one_word(self):
-        utt = SimpleNamespace(speaker="s", wav=SimpleNamespace(stem="u"),
-                              words=[(w, 0, 1) for w in "a b c d".split()])
+        utt = Utterance(Path("u.wav"), [(w, 0, 1) for w in "a b c d".split()], [], "s", "dev")
         out = make_mismatches(utt, ["a", "x"])
         assert out == make_mismatches(utt, ["a", "x"])          # reproducible
         assert out["match"] == ["a", "b", "c", "d"]

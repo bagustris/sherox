@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from functools import lru_cache
+from importlib.metadata import version
 from typing import Optional
 
 from .. import ConfigError
@@ -117,6 +118,12 @@ def _load_tagger(fugashi, dicdir: str):
     return fugashi.Tagger(f'-d "{dicdir}"')
 
 
+def dictionary_name() -> str:
+    """Name and version of the dictionary, for the output."""
+    import unidic_lite  # noqa: PLC0415
+    return f"unidic-lite {version('unidic-lite')} (UniDic {unidic_lite.VERSION})"
+
+
 def check_dictionary(words: list[str]) -> None:
     """Raise :class:`ConfigError` if ``words`` need the dictionary and it is missing."""
     if any(_NEEDS_READING_RE.search(_plain(w)) for w in words):
@@ -125,9 +132,24 @@ def check_dictionary(words: list[str]) -> None:
 
 # ── Characters and numbers ───────────────────────────────────────────────────
 
+def write_out_marks(text: str) -> str:
+    """Replace the marks that repeat a kana, one character for one: いすゞ is いすず."""
+    out = ""
+    for c in text:
+        if c in "ゝヽゞヾ" and out and is_kana(out[-1]):         # the last two are voiced
+            plain = unicodedata.normalize("NFD", out[-1])[0]
+            c = unicodedata.normalize("NFC", plain + "\u3099" * (c in "ゞヾ"))[0]
+        out += c
+    return out
+
+
 def to_hiragana(text: str) -> str:
-    """Shift katakana to hiragana; ー and everything else is unchanged."""
-    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in text)
+    """Shift katakana to hiragana, one character for one; ー is unchanged.
+
+    Old kana are spelled as they sound: いすゞ is いすず, ゐ is い, ゑ is え.
+    """
+    text = "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in write_out_marks(text))
+    return text.replace("ゐ", "い").replace("ゑ", "え")
 
 
 def join_lines(text: str) -> str:
@@ -149,7 +171,7 @@ def _plain(word: str) -> str:
     # NFKC would turn Ⅲ into Latin letters and ℃ into °C, which have no reading.
     text = "".join(c if "Ⅰ" <= c <= "ⅿ" else unicodedata.normalize("NFKC", c) for c in word)
     text = unicodedata.normalize("NFC", text).replace("°C", "℃")
-    return _dictionary_form("".join(text.split()))
+    return _dictionary_form(write_out_marks("".join(text.split())))
 
 
 def number_reading(n: int) -> str:
@@ -350,21 +372,39 @@ def has_other_readings(word: str) -> bool:
     tokens (何, 日本, 明日), or if there are digits, whose reading depends on the
     counter.  Other divisions (東京 as 東 + 京) are nearly always wrong and ignored.
     """
+    return bool(re.search("[0-9]", _plain(word))) or len(dictionary_readings(word)) > 1
+
+
+def dictionary_readings(word: str) -> set[str]:
+    """All readings of ``word`` for its most likely division into tokens.
+
+    Empty if there is nothing to look up, or if there are digits, whose reading
+    does not come from the dictionary alone.
+    """
     text = _plain(word)
-    if not _MAY_HAVE_READING_RE.search(text):
-        return False
-    if re.search("[0-9]", text):
-        return True
-    paths = [[(t.surface, to_hiragana(t.feature.kana or "")) for t in path]
-             for path in _require_tagger().nbestToNodeList(text, 10)]
-    best = paths[0]
-    return any(path != best and [t[0] for t in path] == [t[0] for t in best]
-               for path in paths[1:])
+    if not _MAY_HAVE_READING_RE.search(text) or re.search("[0-9]", text):
+        return set()
+    try:
+        tagger = _require_tagger()
+    except ConfigError:
+        return set()                    # only letters or symbols, see readings()
+    paths = [[(t.surface, to_hiragana(t.feature.kana or t.surface)) for t in path]
+             for path in tagger.nbestToNodeList(text, 10)]
+    best = [surface for surface, _ in paths[0]]
+    return {"".join(c for _, kana in path for c in kana if _is_word_char(c))
+            for path in paths if [surface for surface, _ in path] == best}
 
 
 # ── Kana ─────────────────────────────────────────────────────────────────────
 
 _SMALL_VOWELS = set("ぁぃぅぇぉ")
+# The kana that each small one makes a new sound with (きゃ, ふぁ, てぃ).
+_JOINS_AFTER = {
+    **dict.fromkeys("ゃゅ", "きぎしじちぢにひびぴみりふゔてでつ"),
+    "ょ": "きぎしじちぢにひびぴみりふゔてで", "ゎ": "くぐ",
+    "ぁ": "うゔふくぐつ", "ぃ": "うゔふくぐすずつぬてで", "ぅ": "とど",
+    "ぇ": "いきぎしじちぢにひびぴみりうゔふくぐすずつ", "ぉ": "うゔふくぐつ",
+}
 _NO_VOWEL = set("っん")
 _SAME_SOUND = str.maketrans("ぢづを", "じずお")
 
@@ -384,22 +424,17 @@ def mora_starts(chars: list[str]) -> list[bool]:
     """Whether each character starts a mora.
 
     きゃ, ふぁ and てぃ are one mora; っ, ん and ー are one each, and so is a small
-    vowel that only lengthens the one before it (ねぇ).  A run of characters that
-    are not kana counts as one unit.
+    kana that makes no new sound with the one before it (ねぇ, やばぃ).  A run of
+    characters that are not kana counts as one unit.
     """
     kana = [to_hiragana(c) for c in chars]
     starts = []
-    for i, c in enumerate(kana):
-        before = kana[i - 1] if i else ""
-        if not is_kana(c):
-            joins = bool(before) and not is_kana(before)
-        elif c in "ゃゅょゎ":
-            joins = bool(_vowel(before)) and before not in "ゃゅょゎ"
-        elif c in _SMALL_VOWELS:
-            joins = bool(_vowel(before)) and _vowel(before) != _vowel(c)
+    for before, c in zip(["", *kana], kana):
+        if is_kana(c):
+            joins = before in _JOINS_AFTER.get(c, "")
         else:
-            joins = False
-        starts.append(not joins)
+            joins = not is_kana(before)
+        starts.append(not (before and joins))
     return starts
 
 

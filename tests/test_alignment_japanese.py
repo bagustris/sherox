@@ -39,6 +39,14 @@ class TestWithoutDictionary:
     def test_kana_words_need_no_dictionary(self):
         assert japanese.readings(["ラーメン、", "は", "ＯＫ"]) == ["らーめん、", "は", "OK"]
 
+    @pytest.mark.parametrize("written, kana", [
+        ("いすゞ", "いすず"), ("こゝろ", "こころ"), ("づゝ", "づつ"), ("つゞく", "つづく"), ("ミスヾ", "みすず"),
+        ("ヱビス", "えびす"), ("ウヰスキー", "ういすきー"),
+        ("ゝ", "ゝ"), ("人ゝ", "人ゝ"),                        # nothing to repeat
+    ])
+    def test_old_kana(self, written, kana):
+        assert japanese.to_hiragana(written) == kana
+
     def test_kanji_and_segmentation_have_install_hint(self):
         for call in (lambda: japanese.readings(["学校"]), lambda: japanese.segment("はい")):
             with pytest.raises(ConfigError, match=r"sherox\[align-ja\]"):
@@ -221,6 +229,12 @@ class TestRealDictionary:
         ("𠮟る", "しかる"), ("𠮷野", "よしの"), ("髙橋", "たかはし"),
     ])
     def test_readings(self, real_dictionary, word, kana):
+        assert japanese.readings([word]) == [kana]
+
+    @pytest.mark.parametrize("word, kana", [
+        ("鈴木すゞさん", "すずきすずさん"), ("ミスヾ書房", "みすずしょぼう"),
+    ])
+    def test_repetition_marks_next_to_kanji(self, real_dictionary, word, kana):
         assert japanese.readings([word]) == [kana]
 
     def test_date_and_unit_in_separate_words(self, real_dictionary):
