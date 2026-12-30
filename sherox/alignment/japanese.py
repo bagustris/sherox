@@ -42,6 +42,9 @@ _DICTIONARY_FORM = str.maketrans({
 })
 _WIDE_POINT_RE = re.compile(r"(?<=[0-9０-９])[．，](?=[0-9０-９])")
 _NUMBER_RE = re.compile(r"[0-9]+(?:,[0-9]{3}(?![0-9]))*(?:\.[0-9]+)*")
+_KANJI_DIGITS = "〇一二三四五六七八九"
+_KANJI_NUMBER_RE = re.compile(f"[{_KANJI_DIGITS}零十百千万億兆何数幾0-9]+")
+_FRACTION_RE = re.compile(f" ?分 ?の ?[{_KANJI_DIGITS}十百千0-9]")      # after the number: 3分の1
 
 # A line break between two of these (kana, kanji, their punctuation) is only a wrap.
 # Not ・, which starts list items.
@@ -49,8 +52,8 @@ _WRAPPABLE = (r"[\u3001-\u30fa\u30fc-\u30ff\u3400-\u9fff\uf900-\ufaff\uff66-\uff
               r"！？，．（）\U00020000-\U0003ffff]")
 _LINE_WRAP_RE = re.compile(rf"(?<={_WRAPPABLE})[^\S\n]*\n[^\S\n]*(?={_WRAPPABLE})")
 
-# UniDic lists the formal reading first; these are the ones normally spoken.
-_READING_OVERRIDES = {("私", "わたくし"): "わたし"}
+# UniDic lists the formal reading (or a name) first; these are the ones normally spoken.
+_READING_OVERRIDES = {("私", "わたくし"): "わたし", ("三本", "みもと"): "さんぼん"}
 # Before さん etc. unidic-lite still reads these as はは, ちち, あに, あね, そふ, そぼ.
 _FAMILY = {"母": "かあ", "父": "とう", "兄": "にい", "姉": "ねえ", "祖父": "じい", "祖母": "ばあ"}
 _FAMILY_SUFFIXES = {"さん", "ちゃん", "さま", "様"}
@@ -65,6 +68,30 @@ _KANJI_MONTHS = {"四": "し", "七": "しち", "九": "く"}
 # Days read with か (ふつか); all others are a plain number with にち.
 _DAYS = {2: "ふつ", 3: "みっ", 4: "よっ", 5: "いつ", 6: "むい", 7: "なの", 8: "よう",
          9: "ここの", 10: "とお", 14: "じゅうよっ", 20: "はつ", 24: "にじゅうよっ"}
+_THINGS = {1: "ひと", 2: "ふた", 3: "みっ", 4: "よっ", 5: "いつ", 6: "むっ", 7: "なな", 8: "やっ",
+           9: "ここの"}                 # with つ
+_WHOLE = {(1, "人"): ("ひと", "り"), (2, "人"): ("ふた", "り"),
+          (20, "歳"): ("はた", "ち"), (20, "才"): ("はた", "ち")}
+# How the end of a number changes before a counter.
+_ENDS_BEFORE_S = {"いち": "いっ", "はち": "はっ", "じゅう": "じゅっ"}
+_ENDS_BEFORE_K_H = {**_ENDS_BEFORE_S, "ろく": "ろっ", "ゃく": "ゃっ"}
+# Counters: the usual reading, the one after っ, the one after ん (さん, まん, なん), and the above.
+_COUNTERS = {
+    "時": ("じ", "じ", "じ", {"よん": "よ", "なな": "しち", "きゅう": "く", "ぜろ": "れい"}),
+    "人": ("にん", "にん", "にん", {"よん": "よ", "なな": "しち"}),
+    "年": ("ねん", "ねん", "ねん", {"よん": "よ"}),
+    "分": ("ふん", "ぷん", "ぷん", _ENDS_BEFORE_K_H),
+    "本": ("ほん", "ぽん", "ぼん", _ENDS_BEFORE_K_H),
+    "杯": ("はい", "ぱい", "ばい", _ENDS_BEFORE_K_H),
+    "匹": ("ひき", "ぴき", "びき", _ENDS_BEFORE_K_H),
+    "階": ("かい", "かい", "がい", _ENDS_BEFORE_K_H),
+    "個": ("こ", "こ", "こ", _ENDS_BEFORE_K_H),
+    "歳": ("さい", "さい", "さい", _ENDS_BEFORE_S),
+    "才": ("さい", "さい", "さい", _ENDS_BEFORE_S),
+}
+_LONG_COUNTERS = {"時間": ("時", "かん"), "分間": ("分", "かん"), "年間": ("年", "かん"),
+                  "年度": ("年", "ど"), "人前": ("人", "まえ")}
+_COUNTER_NAMES = {"つ", *_COUNTERS, *_LONG_COUNTERS}
 
 
 def is_japanese(language: str) -> bool:
@@ -150,7 +177,9 @@ def _digit_by_digit(digits: str) -> str:
 
 
 def _written_number_reading(number: str) -> str:
-    """Reading of a match of ``_NUMBER_RE``: ``1,200``, ``3.14``, ``0120``."""
+    """Reading of a number as found in the text: ``1,200``, ``3.14``, ``0120``, ``十四``."""
+    if not number[0].isascii():
+        return number_reading(_small_number(number))
     whole, *decimals = number.split(".")
     digits = whole.replace(",", "")
     # Long numbers without separators and those with a leading 0 are phone numbers, codes…
@@ -164,20 +193,57 @@ def _written_number_reading(number: str) -> str:
     return "てん".join([out, *map(_digit_by_digit, decimals)])
 
 
+def _small_number(number: str) -> Optional[int]:
+    """Value of ``number`` if it has at most two digits (4, 04, 十四), else ``None``."""
+    if re.fullmatch("[0-9]{1,2}", number):
+        return int(number)
+    tens, ten, ones = number.rpartition("十")
+    if len(tens) > 1 or len(ones) > 1 or not set(tens + ones) <= set(_KANJI_DIGITS):
+        return None
+    return (10 * (_KANJI_DIGITS.index(tens or "一")) if ten else 0) + (
+        _KANJI_DIGITS.index(ones) if ones else 0)
+
+
 def _date_reading(number: str, before: str, after: str) -> Optional[tuple[str, str]]:
     """Readings of ``number`` and ``after`` if they are a month or a day, else ``None``."""
     if after not in ("月", "日", "日間"):
         return None
-    n = int(number) if number.isdigit() and len(number) <= 2 else None      # 04月 is 4月
+    n = _small_number(number)           # 04月 is 4月
     plain = _written_number_reading(number) if n is None else number_reading(n)
     if after == "月":
         return _MONTHS.get(n, plain), "がつ"
     if n == 1 and before.endswith("月") and after == "日":
         return "つい", "たち"           # otherwise 1日 is a duration, いちにち
-    if n in (19, 29):
-        plain = plain.replace("きゅう", "く")
+    if n in (17, 19, 27, 29):
+        plain = plain.replace("なな", "しち").replace("きゅう", "く")
     number_part, day = (_DAYS[n], "か") if n in _DAYS else (plain, "にち")
     return number_part, day + ("かん" if after == "日間" else "")
+
+
+def _counter_reading(number: str, plain: str, counter: str,
+                     following: str = "") -> Optional[tuple[str, str]]:
+    """Readings of ``number``, otherwise read ``plain``, and of ``counter`` after it.
+
+    The last part of a number decides, so ``plain`` may be only that from 100 on.
+    ``None`` if there is no such reading (10つ).
+    """
+    n = _small_number(number)
+    if counter == "つ":
+        return (_THINGS[n], "つ") if n in _THINGS else None
+    if (n, counter) in _WHOLE and following != "代":        # 20歳代: にじゅっさいだい
+        return _WHOLE[n, counter]
+    counter, rest = _LONG_COUNTERS.get(counter, (counter, ""))
+    if n is not None:
+        plain = number_reading(n)       # 05分 is 5分
+    usual, after_tsu, after_n, ends = _COUNTERS[counter]
+    for end, changed in ends.items():
+        if plain.endswith(end) and ("." not in number or changed[-1] == "っ"):  # 2.4時間 keeps よん
+            plain = plain.removesuffix(end) + changed
+    if plain.endswith("っ"):
+        usual = after_tsu
+    elif plain.endswith("ん") and (counter == "分" or not plain.endswith("よん")):
+        usual = after_n
+    return plain, usual + rest
 
 
 # ── Readings ─────────────────────────────────────────────────────────────────
@@ -224,33 +290,54 @@ def readings(words: list[str], keep_katakana: bool = False) -> list[str]:
     # MeCab never builds a token across a space, so tokens map onto words exactly.
     text = " ".join(plain)
     owner = [i for i, w in enumerate(plain) for _ in range(len(w) + 1)]
-    numbers = {m.start(): m for m in _NUMBER_RE.finditer(text)}
-    tokens = []                         # (start, token); a number is a match, not a token
+    found = {}                          # position → token
     pos = 0
     for token in tagger(text):
         start = text.find(token.surface, pos)
-        if start < 0 or not token.surface.strip():
-            continue
-        end = start + len(token.surface)
-        if start in numbers and end <= numbers[start].end():
-            tokens.append((start, numbers[start]))
-            end = numbers[start].end()  # skips the rest of 3.14, which is several tokens
-        else:
-            tokens.append((start, token))
-        pos = end
+        if start >= 0 and token.surface.strip():
+            found[start] = token
+            pos = start + len(token.surface)
+    numbers = {m.start(): m for m in _NUMBER_RE.finditer(text)}
+    for m in _KANJI_NUMBER_RE.finditer(text):
+        counter = found.get(m.end() + text.startswith(" ", m.end()))
+        if (m.start() in found and counter and _small_number(m[0]) is not None
+                and counter.surface in {"日", "日間", *_COUNTER_NAMES}):
+            numbers[m.start()] = m
+    tokens = []                         # (start, token); a number is a match, not a token
+    pos = 0
+    for start, token in found.items():
+        if start < pos:
+            continue                    # the rest of 3.14 or 十四, which are several tokens
+        pos = start + len(token.surface)
+        if start in numbers and pos <= numbers[start].end():
+            pos = numbers[start].end()
+            token = numbers[start]
+        tokens.append((start, token))
 
     surfaces = ["", *(t[0] if isinstance(t, re.Match) else t.surface for _, t in tokens), ""]
     out = [""] * len(words)
-    unit = None                         # reading of 月 or 日, set by the number before it
+    counter = None                      # its reading, set by the number before it
     for k, (start, token) in enumerate(tokens, 1):
         before, surface, after = surfaces[k - 1:k + 2]
-        if unit is not None:
-            reading, unit = unit, None
-        elif isinstance(token, re.Match):
-            date = _date_reading(surface, before, after)
-            reading, unit = date or (_written_number_reading(surface), None)
+        if counter is not None:
+            reading, counter = counter, None
         else:
-            reading = _token_reading(token, before, after, keep_katakana)
+            if isinstance(token, re.Match):
+                is_number = True
+                reading = _written_number_reading(surface)
+                pair = _date_reading(surface, before, after)
+            else:
+                is_number = token.feature.pos2 == "数詞"
+                reading = _token_reading(token, before, after, keep_katakana)
+                pair = ("おと", "とい") if (surface, after) == ("一昨", "日") else None
+            if is_number and not pair and after in _COUNTER_NAMES:
+                # ブン is a part, as in 3分の1, but the dictionary also gives it for 10分で.
+                is_part = tokens[k][1].feature.kana == "ブン" and (
+                    not surface[0].isascii() or _FRACTION_RE.match(text, start + len(surface)))
+                if not is_part:
+                    pair = _counter_reading(surface, reading, after, surfaces[k + 2])
+            if pair:
+                reading, counter = pair
         out[owner[start]] += reading
     return [reading if _MAY_HAVE_READING_RE.search(w) else kana
             for w, reading, kana in zip(plain, out, kana_only)]

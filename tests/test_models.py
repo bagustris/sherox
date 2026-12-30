@@ -11,6 +11,7 @@ from sherox.models import (
     _OTHER_MODELS,
     print_model_table,
 )
+from sherox.tts import _TTS_MODELS as TTS_REGISTRY
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +62,16 @@ class TestModelRegistry:
     def test_tts_includes_eng(self):
         langs = [e[1] for e in _TTS_MODELS]
         assert "en" in langs
+
+    def test_tts_names_are_the_models_in_use(self):
+        """The Japanese row named a voice that sherox.tts does not use."""
+        rows = {name.split()[0]: (name, langs, notes) for name, langs, _, _, notes in _TTS_MODELS}
+        shared_langs = rows["supertonic-3"][1].split(", ")
+        for code, meta in TTS_REGISTRY.items():
+            if meta["backend"] == "supertonic":
+                assert meta["lang_code"] in shared_langs, code
+            else:
+                assert (meta.get("extracted") or meta["voice_name"]) in rows[code][0], code
 
     def test_sid_in_other(self):
         modules = [e[0] for e in _OTHER_MODELS]

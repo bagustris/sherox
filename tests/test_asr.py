@@ -1,13 +1,19 @@
 import argparse
+import io
 import tempfile
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
+import soundfile as sf
 
 import sherox.asr as main_module
-from sherox import ConfigError, SherpaError
+from sherox import AudioError, ConfigError, SherpaError
+
+from .test_utils import _make_archive
 
 
 # ---------------------------------------------------------------------------
@@ -341,46 +347,34 @@ class TestValidateVad:
 # _validate_wav
 # ---------------------------------------------------------------------------
 
-def _mock_sf(channels: int, samplerate: int):
-    mock_f = MagicMock()
-    mock_f.__enter__ = MagicMock(return_value=mock_f)
-    mock_f.__exit__ = MagicMock(return_value=False)
-    mock_f.channels = channels
-    mock_f.samplerate = samplerate
-    return mock_f
+def _write_wav(path, seconds=0.5, rate=16000, channels=1):
+    sf.write(path, np.zeros((int(rate * seconds), channels)), rate)
+    return str(path)
 
 
 class TestValidateWav:
-    def test_exits_when_file_not_found(self, tmp_path):
-        with pytest.raises(ConfigError):
+    def test_missing_file(self, tmp_path, capsys):
+        with pytest.raises(AudioError):
             main_module._validate_wav(str(tmp_path / "missing.wav"), 16000)
+        assert "Audio file not found" in capsys.readouterr().err
 
-    def test_exits_on_multichannel_audio(self, tmp_path):
+    def test_unreadable_file(self, tmp_path, capsys):
         wav = tmp_path / "audio.wav"
-        wav.touch()
-        with patch("sherox.asr.sf.SoundFile", return_value=_mock_sf(2, 16000)):
-            with pytest.raises(ConfigError):
-                main_module._validate_wav(str(wav), 16000)
+        wav.write_text("not audio")
+        with pytest.raises(AudioError):
+            main_module._validate_wav(str(wav), 16000)
+        assert "Cannot read audio file" in capsys.readouterr().err
 
-    def test_warns_on_wrong_sample_rate(self, tmp_path, capsys):
-        wav = tmp_path / "audio.wav"
-        wav.touch()
-        with patch("sherox.asr.sf.SoundFile", return_value=_mock_sf(1, 44100)):
-            main_module._validate_wav(str(wav), 16000)  # should NOT raise
-        assert "resampling" in capsys.readouterr().out
+    def test_other_rate_and_channels_are_only_noted(self, tmp_path, capsys):
+        wav = _write_wav(tmp_path / "audio.wav", rate=44100, channels=2)
+        main_module._validate_wav(wav, 16000)
+        out = capsys.readouterr().out
+        assert "2 channels" in out
+        assert "resampling" in out
 
-    def test_passes_for_valid_mono_16khz_audio(self, tmp_path):
-        wav = tmp_path / "audio.wav"
-        wav.touch()
-        with patch("sherox.asr.sf.SoundFile", return_value=_mock_sf(1, 16000)):
-            main_module._validate_wav(str(wav), 16000)  # should not raise
-
-    def test_exits_when_soundfile_raises(self, tmp_path):
-        wav = tmp_path / "audio.wav"
-        wav.touch()
-        with patch("sherox.asr.sf.SoundFile", side_effect=Exception("corrupt")):
-            with pytest.raises(ConfigError):
-                main_module._validate_wav(str(wav), 16000)
+    def test_silent_for_mono_16khz_audio(self, tmp_path, capsys):
+        main_module._validate_wav(_write_wav(tmp_path / "audio.wav"), 16000)
+        assert capsys.readouterr().out == ""
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +617,7 @@ class TestDownloadModel:
 
         with patch.object(main_module, "_download_file"), \
              patch("tarfile.open") as mock_tar, \
-             pytest.raises(ConfigError):
+             pytest.raises(SherpaError):
             mock_tar.return_value.__enter__ = MagicMock(return_value=MagicMock())
             mock_tar.return_value.__exit__ = MagicMock(return_value=False)
             main_module._download_model(str(model_dir), "")
@@ -841,29 +835,6 @@ class TestDownloadModel:
 
 
 # ---------------------------------------------------------------------------
-# _require_soundfile — success path
-# ---------------------------------------------------------------------------
-
-class TestRequireSoundfile:
-    def test_imports_when_sentinel_is_none(self):
-        import types
-        fake_sf = MagicMock()
-        fake_sf.SoundFile = MagicMock()
-        initial = types.SimpleNamespace(SoundFile=None)
-        with patch.object(main_module, "sf", initial):
-            with patch.dict("sys.modules", {"soundfile": fake_sf}):
-                result = main_module._require_soundfile()
-        assert result is fake_sf
-
-    def test_returns_early_when_already_loaded(self):
-        fake_sf = MagicMock()
-        fake_sf.SoundFile = MagicMock()
-        with patch.object(main_module, "sf", fake_sf):
-            result = main_module._require_soundfile()
-        assert result is fake_sf
-
-
-# ---------------------------------------------------------------------------
 # _validate_runtime_args — numeric checks
 # ---------------------------------------------------------------------------
 
@@ -962,93 +933,14 @@ class TestDownloadFile:
         # No percentage should be printed since total is 0
         assert capsys.readouterr().out == ""
 
-
-# ---------------------------------------------------------------------------
-# _safe_tar_members
-# ---------------------------------------------------------------------------
-
-class TestSafeTarMembers:
-    def test_yields_safe_member(self, tmp_path):
-        member = MagicMock()
-        member.name = "safe_file.txt"
-        member.isdev.return_value = False
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(main_module._safe_tar_members(tf, tmp_path))
-        assert member in result
-
-    def test_skips_device_file(self, tmp_path):
-        member = MagicMock()
-        member.name = "safe_file.txt"
-        member.isdev.return_value = True
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(main_module._safe_tar_members(tf, tmp_path))
-        assert result == []
-
-    def test_skips_path_traversal(self, tmp_path):
-        member = MagicMock()
-        member.name = "../etc/passwd"
-        member.isdev.return_value = False
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(main_module._safe_tar_members(tf, tmp_path))
-        assert result == []
-
-    def test_yields_nested_safe_member(self, tmp_path):
-        member = MagicMock()
-        member.name = "subdir/file.txt"
-        member.isdev.return_value = False
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(main_module._safe_tar_members(tf, tmp_path))
-        assert member in result
-
-
-# ---------------------------------------------------------------------------
-# _safe_extract_tar
-# ---------------------------------------------------------------------------
-
-class TestSafeExtractTar:
-    def test_extracts_safe_member(self, tmp_path):
-        member = MagicMock()
-        member.name = "safe_file.txt"
-        member.issym.return_value = False
-        member.islnk.return_value = False
-        tar = MagicMock()
-        tar.getmembers.return_value = [member]
-        main_module._safe_extract_tar(tar, tmp_path)
-        tar.extract.assert_called_once_with(member, path=tmp_path.resolve())
-
-    def test_skips_symlinks(self, tmp_path):
-        member = MagicMock()
-        member.name = "link"
-        member.issym.return_value = True
-        member.islnk.return_value = False
-        tar = MagicMock()
-        tar.getmembers.return_value = [member]
-        main_module._safe_extract_tar(tar, tmp_path)
-        tar.extract.assert_not_called()
-
-    def test_skips_hard_links(self, tmp_path):
-        member = MagicMock()
-        member.name = "hardlink"
-        member.issym.return_value = False
-        member.islnk.return_value = True
-        tar = MagicMock()
-        tar.getmembers.return_value = [member]
-        main_module._safe_extract_tar(tar, tmp_path)
-        tar.extract.assert_not_called()
-
-    def test_skips_path_traversal(self, tmp_path):
-        member = MagicMock()
-        member.name = "../outside.txt"
-        member.issym.return_value = False
-        member.islnk.return_value = False
-        tar = MagicMock()
-        tar.getmembers.return_value = [member]
-        main_module._safe_extract_tar(tar, tmp_path)
-        tar.extract.assert_not_called()
+    def test_json_mode_keeps_stdout_clean(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(main_module, "_json_mode", True)
+        source = tmp_path / "source"
+        source.write_bytes(b"x")
+        main_module._download_file(source.as_uri(), tmp_path / "file")
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "100%" in captured.err
 
 
 # ---------------------------------------------------------------------------
@@ -1086,32 +978,13 @@ class TestValidateDiarizationModels:
         emb.parent.mkdir(parents=True)
         emb.touch()
 
-        # Create the seg model path after fake extraction
-        seg_dir = tmp_path / "models" / main_module._DIAR_SEG_EXTRACTED
-        seg_file = seg_dir / main_module._DIAR_SEG_MODEL_FILE
-
         def fake_download(url, dest):
-            # simulate archive download
-            pass
+            _make_archive(dest, f"{main_module._DIAR_SEG_EXTRACTED}/{main_module._DIAR_SEG_MODEL_FILE}")
 
-        def fake_tar_open(*args, **kwargs):
-            # On enter, create the seg file to simulate extraction
-            seg_dir.mkdir(parents=True, exist_ok=True)
-            seg_file.parent.mkdir(parents=True, exist_ok=True)
-            seg_file.touch()
-            ctx = MagicMock()
-            ctx.__enter__ = MagicMock(return_value=MagicMock())
-            ctx.__exit__ = MagicMock(return_value=False)
-            return ctx
-
-        with patch.object(main_module, "_download_file", side_effect=fake_download), \
-             patch("sherox.asr._safe_extract_tar"), \
-             patch("tarfile.open", side_effect=fake_tar_open):
-            # The seg model is created by fake_tar_open, so it exists after extraction
-            result_seg, result_emb = main_module._validate_diarization_models(
-                "", str(emb), tmp_path
-            )
-        assert main_module._DIAR_SEG_MODEL_FILE in result_seg
+        with patch.object(main_module, "_download_file", side_effect=fake_download):
+            result_seg, _ = main_module._validate_diarization_models("", str(emb), tmp_path)
+        assert Path(result_seg).read_text() == "new"
+        assert [p.name for p in emb.parent.iterdir() if p.name.endswith(".bz2")] == []
 
     def test_downloads_emb_when_missing(self, tmp_path):
         # Create the seg path to skip seg download
@@ -1408,23 +1281,6 @@ class TestMain:
         called_dir = mock_vm.call_args[0][0]
         assert main_module._REAZON_JA_EN_MLS_TARGET in called_dir
 
-    def test_auto_offline_for_whisper_model_type(self):
-        args = self._common_patches(None, model_type="whisper", offline=False)
-        mock_rec = MagicMock()
-
-        with patch.object(main_module, "parse_args", return_value=args), \
-             patch.object(main_module, "_validate_runtime_args"), \
-             patch.object(main_module, "_validate_model"), \
-             patch.object(main_module, "_validate_vad", return_value="models/silero.onnx"), \
-             patch.object(main_module, "_validate_mic"), \
-             patch("sherox.asr.build_offline_recognizer", return_value=mock_rec), \
-             patch("sherox.asr.build_vad", return_value=MagicMock()), \
-             patch("sherox.asr.mic_stream", return_value=iter([])), \
-             patch("sherox.asr.run_offline_vad_streaming"):
-            main_module.main()
-        # Should have switched to offline automatically — no assertion needed,
-        # just verify no exception raised
-
     def test_offline_with_diarization(self):
         args = self._common_patches(None, offline=True, diarization=True)
         mock_rec = MagicMock()
@@ -1679,7 +1535,7 @@ class TestMicTranscriptPath:
         assert result_path.parent == tmp_path
         assert result_path.name.startswith("sherox_asr_parakeet-tdt-0.6b-v2-int8_")
         assert result_path.suffix == ".vtt"
-        assert tmp_path.is_dir()  # created if missing
+
 
     def test_falls_back_to_system_temp_dir(self):
         args = argparse.Namespace(output="", output_dir="", output_format="txt")
@@ -1785,7 +1641,7 @@ class TestDownloadModelExtractionFailure:
 
         with patch.object(main_module, "_download_file"), \
              patch("tarfile.open", side_effect=Exception("corrupt tar")), \
-             pytest.raises(ConfigError):
+             pytest.raises(SherpaError):
             main_module._download_model(str(model_dir), "")
 
 
@@ -1801,7 +1657,7 @@ class TestValidateDiarizationModelsErrors:
 
         with patch.object(main_module, "_download_file"), \
              patch("tarfile.open", side_effect=Exception("corrupt")), \
-             pytest.raises(ConfigError):
+             pytest.raises(SherpaError):
             main_module._validate_diarization_models("", str(emb), tmp_path)
 
     def test_exits_when_seg_file_missing_after_extraction(self, tmp_path):
@@ -1809,15 +1665,232 @@ class TestValidateDiarizationModelsErrors:
         emb.parent.mkdir(parents=True)
         emb.touch()
 
-        def fake_tar_open(*args, **kwargs):
-            # Does not create the seg model file → seg_path.exists() is False
-            ctx = MagicMock()
-            ctx.__enter__ = MagicMock(return_value=MagicMock())
-            ctx.__exit__ = MagicMock(return_value=False)
-            return ctx
+        def fake_download(url, dest):
+            _make_archive(dest, f"{main_module._DIAR_SEG_EXTRACTED}/README.md")
 
-        with patch.object(main_module, "_download_file"), \
-             patch("tarfile.open", side_effect=fake_tar_open), \
-             patch.object(main_module, "_safe_extract_tar"), \
+        with patch.object(main_module, "_download_file", side_effect=fake_download), \
              pytest.raises(ConfigError):
             main_module._validate_diarization_models("", str(emb), tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Default model and pipeline
+# ---------------------------------------------------------------------------
+
+class TestResolveDefaultModel:
+    @pytest.mark.parametrize("language, model_type, offline, target", [
+        ("en", "", False, "_PARAKEET_INT8_TARGET"),
+        ("en", "sense_voice", True, "_SENSE_VOICE_TARGET"),
+        ("ja", "sense_voice", False, "_SENSE_VOICE_TARGET"),
+        ("fr", "cohere_transcribe", True, "_COHERE_TRANSCRIBE_TARGET"),
+        ("en", "zipformer2", False, "_MODEL_TARGET"),
+        ("en", "transducer", False, "_MODEL_TARGET"),
+        ("ja", "nemo_ctc", True, "_PARAKEET_CTC_JA_INT8_TARGET"),
+        ("ja", "ja-en", False, "_REAZON_JA_EN_TARGET"),
+    ])
+    def test_type_gets_its_own_model(self, language, model_type, offline, target):
+        _, name = main_module._resolve_default_model(language, model_type, offline)
+        assert name == getattr(main_module, target)
+
+    @pytest.mark.parametrize("language, model_type, offline", [
+        ("en", "whisper", True),
+        ("en", "moonshine", True),
+        ("en", "paraformer", True),
+        ("en", "zipformer2", True),
+        ("ja", "zipformer2", False),
+        ("ja", "nemo_transducer", True),
+        ("fr", "nemo_ctc", True),
+        ("ja", "whisper-turbo", False),
+    ])
+    def test_no_default_model_for_the_type(self, language, model_type, offline):
+        """These used to download and load an English model of another type."""
+        with pytest.raises(ConfigError, match=f"no default '{model_type}' model"):
+            main_module._resolve_default_model(language, model_type, offline)
+
+    @pytest.mark.parametrize("offline", [False, True])
+    def test_unsupported_language_lists_the_supported_ones(self, offline):
+        with pytest.raises(ConfigError, match="'fr'.*ar, de, en, id, ja, ru, th, vi, zh"):
+            main_module._resolve_default_model("fr", "", offline)
+
+    def test_every_supported_language_has_a_model(self):
+        for language in ("ar", "de", "en", "id", "ja", "ru", "th", "vi", "zh"):
+            assert main_module._resolve_default_model(language, "", False)[1]
+
+
+class TestNormalizeLanguage:
+    @pytest.mark.parametrize("value, code", [
+        ("en-US", "en"), ("en_GB", "en"), (" EN ", "en"), ("English", "en"),
+        ("zh-CN", "zh"), ("zh-Hant-TW", "zh"), ("ja-JP", "ja"), ("Japanese", "ja"), ("yue", "yue"),
+    ])
+    def test_region_and_name(self, value, code):
+        assert main_module._normalize_language(value) == code
+
+
+class TestResolveLanguageModel:
+    @pytest.mark.parametrize("language", ["id", "zh", "ar", "ru", "th", "vi"])
+    @pytest.mark.parametrize("offline", [False, True])
+    def test_streaming_only_languages_are_online(self, language, offline):
+        assert main_module.resolve_language_model(language, offline) == (
+            "", main_module._MULTILINGUAL_STREAMING_TARGET, False
+        )
+
+    @pytest.mark.parametrize("language, offline, expected", [
+        ("en", False, ("", "_PARAKEET_INT8_TARGET", True)),
+        ("ja", False, ("nemo_ctc", "_PARAKEET_CTC_JA_INT8_TARGET", True)),
+        ("de", False, ("", "_GERMAN_STREAMING_TARGET", False)),
+        ("de", True, ("nemo_ctc", "_GERMAN_NEMO_TARGET", True)),
+    ])
+    def test_offline_languages(self, language, offline, expected):
+        model_type, target, needs_offline = expected
+        assert main_module.resolve_language_model(language, offline) == (
+            model_type, getattr(main_module, target), needs_offline
+        )
+
+
+def test_download_model_refuses_a_type_without_download(tmp_path, capsys):
+    """It used to put the English zipformer into the missing directory."""
+    with patch.object(main_module, "_download_file") as download, pytest.raises(ConfigError):
+        main_module._download_model(str(tmp_path / "my-whisper"), "whisper")
+    download.assert_not_called()
+    assert "Model directory not found" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Whole runs with stubbed models
+# ---------------------------------------------------------------------------
+
+class _Run:
+    """Runs main() with stubbed models; the loops "hear" *segments* and record their input."""
+
+    def __init__(self, segments=((0.0, 1.0, "hello"),)):
+        self.segments = segments
+        self.calls = []
+
+    def _loop(self, name):
+        def loop(*args, **kwargs):
+            audio = kwargs["audio_gen"] if "audio_gen" in kwargs else args[1]
+            samples = sum(len(chunk) for chunk in audio)
+            self.calls.append(SimpleNamespace(loop=name, samples=samples, **kwargs))
+            kwargs["subtitles"].extend(self.segments)
+        return loop
+
+    def __call__(self, *argv, pcm=b""):
+        self.vad = MagicMock()
+        stdin = SimpleNamespace(buffer=io.BytesIO(pcm))
+        with patch("sys.argv", ["sherox.asr", *argv]), \
+             patch("sys.stdin", stdin), \
+             patch.object(main_module, "_validate_model") as self.validate_model, \
+             patch.object(main_module, "_validate_vad", return_value=""), \
+             patch.object(main_module, "_validate_mic"), \
+             patch.object(main_module, "build_recognizer"), \
+             patch.object(main_module, "build_offline_recognizer"), \
+             patch.object(main_module, "warmup_offline_recognizer"), \
+             patch.object(main_module, "build_vad") as self.build_vad, \
+             patch.object(main_module, "mic_stream", self._mic), \
+             patch.object(main_module, "run_streaming", self._loop("online")), \
+             patch.object(main_module, "run_offline_vad_streaming", self._loop("offline")):
+            main_module._main_impl()
+
+    @staticmethod
+    def _mic(capture_rate, chunk_size):
+        yield np.zeros(capture_rate, dtype=np.float32)
+
+
+ONLINE = ["--model-dir", "models/zipformer-en-2023"]
+OFFLINE = ["--model-dir", "models/x-whisper-tiny"]
+
+
+class TestOutputFile:
+    @pytest.mark.parametrize("model", [ONLINE, OFFLINE], ids=["online", "offline"])
+    @pytest.mark.parametrize("source", ["--pipe", "--mic", "--wav"])
+    def test_written_for_every_source_and_pipeline(self, model, source, tmp_path):
+        out = tmp_path / "new" / "out.txt"
+        source = [source]
+        if source == ["--wav"]:
+            source.append(_write_wav(tmp_path / "a.wav"))
+        _Run()(*source, *model, "--output", str(out), pcm=bytes(32000))
+        assert out.read_text() == "hello\n"
+
+    @pytest.mark.parametrize("source", ["--pipe", "--mic", "--wav"])
+    def test_notice_when_there_is_no_speech(self, source, tmp_path, capsys):
+        out = tmp_path / "out.txt"
+        out.write_text("earlier transcript")
+        source = [source]
+        if source == ["--wav"]:
+            source.append(_write_wav(tmp_path / "a.wav"))
+        _Run(segments=())(*source, *OFFLINE, "--output", str(out))
+        assert "No speech found" in capsys.readouterr().out
+        assert out.read_text() == "earlier transcript"
+
+    def test_unwritable_output_is_reported(self, tmp_path, capsys):
+        (tmp_path / "file").touch()
+        with pytest.raises(ConfigError):
+            _Run()("--pipe", *OFFLINE, "--output", str(tmp_path / "file" / "out.txt"))
+        assert "Could not write output" in capsys.readouterr().err
+
+
+class TestCaptureRate:
+    @pytest.mark.parametrize("source", ["--pipe", "--mic"])
+    @pytest.mark.parametrize("model", [ONLINE, OFFLINE], ids=["online", "offline"])
+    def test_input_is_resampled_to_the_model_rate(self, source, model):
+        """The VAD ends the process at any rate but 16 kHz."""
+        run = _Run()
+        run(source, *model, "--capture-rate", "48000", "--no-save-transcript", pcm=bytes(48000 * 2))
+        [call] = run.calls
+        assert call.sample_rate == 16000
+        assert call.samples == (16000 if source == "--mic" else 17920)      # --pipe pads the last chunk
+        if model is OFFLINE:
+            assert [c.args[0].sample_rate for c in run.build_vad.call_args_list] == [16000]
+
+    def test_other_model_rate_is_an_error_for_the_vad(self, capsys):
+        argv = ["--pipe", *OFFLINE, "--sample-rate", "8000"]
+        with pytest.raises(ConfigError):
+            _Run()(*argv)
+        assert "needs a sample rate of 16000 Hz, got 8000" in capsys.readouterr().err
+
+
+class TestPipelineSwitch:
+    def test_offline_only_model(self, capsys):
+        run = _Run()
+        run("--pipe", *OFFLINE)
+        assert run.calls[0].loop == "offline"
+        assert "offline-only" in capsys.readouterr().out
+
+    def test_streaming_only_model(self, capsys):
+        run = _Run()
+        run("--pipe", "--language", "id", "--offline")
+        assert run.calls[0].loop == "online"
+        assert "streaming-only" in capsys.readouterr().out
+        model_dir, model_type = run.validate_model.call_args.args
+        assert Path(model_dir).name == main_module._MULTILINGUAL_STREAMING_TARGET
+        assert model_type == "multilingual_streaming"
+
+    def test_type_without_default_model_downloads_nothing(self, capsys):
+        run = _Run()
+        with pytest.raises(ConfigError):
+            run("--pipe", "--offline", "--model-type", "whisper")
+        run.validate_model.assert_not_called()
+        assert "Pass --model-dir" in capsys.readouterr().err
+
+
+class TestBatchOutputNames:
+    def test_same_name_in_different_folders(self, tmp_path):
+        wavs = []
+        for folder in ("a/spk1", "a/spk2", "b"):
+            (tmp_path / folder).mkdir(parents=True)
+            wavs.append(_write_wav(tmp_path / folder / ("s.wav" if folder != "b" else "t.wav")))
+        out = tmp_path / "out"
+        _Run()("--wav", *wavs, *OFFLINE, "--output-dir", str(out))
+        assert sorted(p.name for p in out.iterdir()) == ["spk1_s.txt", "spk2_s.txt", "t.txt"]
+
+    def test_only_as_many_folders_as_needed(self):
+        assert main_module._output_stems(["/c/1/x/s.wav", "/c/2/x/s.wav", "/c/2/y/s.wav"]) == [
+            "1_x_s", "2_x_s", "y_s",
+        ]
+        assert main_module._output_stems(["s.wav", "s.b.wav"]) == ["s", "s.b"]
+
+    @pytest.mark.parametrize("names", [["s.wav", "s.wav"], ["s.wav", "s.flac"], ["/s.wav", "/s.flac"]])
+    def test_inputs_that_cannot_be_told_apart(self, names, capsys):
+        with pytest.raises(ConfigError):
+            main_module._output_stems(names)
+        assert "same output file" in capsys.readouterr().err

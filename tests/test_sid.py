@@ -8,7 +8,7 @@ import pytest
 import soundfile as sf
 
 import sherox.sid as sid_module
-from sherox import ConfigError, SherpaError
+from sherox import AudioError, ConfigError, SherpaError
 from sherox.config import SidConfig
 
 
@@ -241,6 +241,22 @@ class TestLoadSpeakerFile:
         spk_file.write_text(f"# comment\n\nbob {wav}\n")
         result = sid_module._load_speaker_file(str(spk_file))
         assert list(result.keys()) == ["bob"]
+
+    def test_files_of_earlier_versions(self, tmp_path):
+        """A space separated name and path; the path may contain spaces."""
+        wav = tmp_path / "my recordings" / "a.wav"
+        wav.parent.mkdir()
+        wav.touch()
+        spk_file = tmp_path / "speakers.txt"
+        spk_file.write_text(f"alice {wav}\nbob   {wav}\ncarol\t{wav}\ndave \t {wav}\n")
+        assert sid_module._load_speaker_file(str(spk_file)) == {
+            name: [str(wav)] for name in ("alice", "bob", "carol", "dave")}
+
+    def test_name_with_a_space_from_an_earlier_version(self, tmp_path):
+        spk_file = tmp_path / "speakers.txt"
+        spk_file.write_text("John Smith /abs/a.wav\n")
+        with pytest.raises(ConfigError, match="line 1.*tab before the path"):
+            sid_module._load_speaker_file(str(spk_file))
 
     def test_multiple_files_per_speaker(self, tmp_path):
         w1 = tmp_path / "a1.wav"
@@ -501,7 +517,41 @@ class TestRunMic:
              patch("sherox.sid.mic_stream", return_value=interrupt_gen()):
             sid_module.run_mic(cfg, {})  # must not propagate
 
-    def test_mic_level_bar_shown(self, tmp_path, capsys):
+    def test_capture_rate_is_resampled_for_vad_and_model(self):
+        cfg = SidConfig(vad_model="vad.onnx", capture_rate=48000)
+        vad = MagicMock(front=MagicMock(samples=[0.0] * 8000))
+        vad.empty.side_effect = [False, True, True, True]
+        with patch.object(sid_module, "_build_extractor"), \
+             patch.object(sid_module, "_build_manager"), \
+             patch.object(sid_module, "_identify", return_value="alice") as identify, \
+             patch("sherox.sid.build_vad", return_value=vad) as build_vad, \
+             patch("sherox.sid.mic_stream", return_value=iter([np.zeros(48000, dtype=np.float32)])):
+            sid_module.run_mic(cfg, {})
+        assert build_vad.call_args.args[0].sample_rate == 16000
+        assert sum(len(c.args[0]) for c in vad.accept_waveform.call_args_list) == 16000
+        assert identify.call_args.args[3] == 16000
+
+    def test_enrollment_is_captured_and_saved_at_the_model_rate(self, tmp_path):
+        vad = MagicMock(front=MagicMock(samples=[0.0] * 8000))
+        vad.empty.side_effect = [False, True, True, True]
+        with patch("sherox.sid.build_vad", return_value=vad) as build_vad, \
+             patch("sherox.sid.mic_stream", return_value=iter([np.zeros(48000, dtype=np.float32)])):
+            sid_module.enroll_speaker_mic("alice", str(tmp_path / "s.txt"), capture_rate=48000)
+        assert build_vad.call_args.args[0].sample_rate == 16000
+        info = sf.info(str(tmp_path / "alice_mic_enroll_001.wav"))
+        assert (info.samplerate, info.duration) == (16000, 0.5)
+
+    def test_enrollment_in_a_new_directory(self, tmp_path):
+        """The recording was lost: the directory was created only after saving it."""
+        vad = MagicMock(front=MagicMock(samples=[0.0] * 8000))
+        vad.empty.side_effect = [False, True, True, True]
+        with patch("sherox.sid.build_vad", return_value=vad), \
+             patch("sherox.sid.mic_stream", return_value=iter([np.zeros(1600, dtype=np.float32)])):
+            sid_module.enroll_speaker_mic("John Smith", str(tmp_path / "new" / "s.txt"))
+        assert sid_module._load_speaker_file(str(tmp_path / "new" / "s.txt")) == {
+            "John Smith": [str(tmp_path / "new" / "John Smith_mic_enroll_001.wav")]}
+
+    def test_mic_level_bar_shown(self, tmp_path, capsys, tty):
         vad_path = tmp_path / "silero_vad.onnx"
         vad_path.touch()
         cfg = SidConfig(vad_model=str(vad_path), capture_rate=16000, show_mic_level=True)
@@ -659,6 +709,24 @@ class TestEnrollSpeaker:
         sid_module.enroll_speaker("alice", [str(wav)], str(spk_file))
         lines = [l for l in spk_file.read_text().splitlines() if l.strip()]
         assert len(lines) == 1, "Duplicate entry must not be written twice"
+
+    def test_name_with_a_space(self, tmp_path):
+        """It was read back as the name John, which made the whole file unusable."""
+        wav = tmp_path / "my ref.wav"
+        wav.touch()
+        spk_file = tmp_path / "speakers.txt"
+        spk_file.write_text(f"alice {wav}\n")                        # earlier version
+        for name in ("alice", "John Smith", " John\tSmith "):
+            sid_module.enroll_speaker(name, [str(wav)], str(spk_file))
+        assert spk_file.read_text() == f"alice {wav}\nJohn Smith\t{wav}\n"
+        assert sid_module._load_speaker_file(str(spk_file)) == {
+            "alice": [str(wav)], "John Smith": [str(wav)]}
+
+    def test_empty_name_is_an_error(self, tmp_path):
+        (tmp_path / "a.wav").touch()
+        with pytest.raises(ConfigError, match="must not be empty"):
+            sid_module.enroll_speaker(" ", [str(tmp_path / "a.wav")], str(tmp_path / "s.txt"))
+        assert not (tmp_path / "s.txt").exists()
 
     def test_stores_absolute_path(self, tmp_path):
         wav = tmp_path / "ref.wav"
@@ -957,3 +1025,21 @@ class TestEnrollSpeakerMic:
         # First WAV was created but must be cleaned up on failure
         wav_files = list(tmp_path.glob("alice_mic_enroll_*.wav"))
         assert wav_files == [], "orphaned WAVs must be removed on write failure"
+
+
+class TestLoadWavFlat:
+    def test_any_rate_and_all_channels(self, tmp_path, capsys):
+        """Only the first channel was used, so a voice on the second one was not heard."""
+        wav = tmp_path / "a.wav"
+        voice = np.sin(np.arange(44100) * 0.05).astype(np.float32)
+        sf.write(wav, np.column_stack([np.zeros_like(voice), voice]), 44100)
+        samples, rate = sid_module._load_wav_flat(str(wav))
+        assert (rate, len(samples)) == (16000, 16000)
+        assert np.abs(samples).max() > 0.4
+        assert "2 channels" in capsys.readouterr().out
+
+    def test_unreadable_file_is_reported(self, tmp_path, capsys):
+        (tmp_path / "a.wav").write_text("not audio")
+        with pytest.raises(AudioError):
+            sid_module._load_wav_flat(str(tmp_path / "a.wav"))
+        assert "Cannot read audio file" in capsys.readouterr().err

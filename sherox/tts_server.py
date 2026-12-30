@@ -34,6 +34,7 @@ try:
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import Response
     from fastapi.routing import APIRouter
+    from pydantic import BaseModel, Field, ValidationError
     import uvicorn
 except ImportError as _e:  # pragma: no cover
     raise ImportError(
@@ -41,11 +42,19 @@ except ImportError as _e:  # pragma: no cover
         "Run: pip install 'sherox[server]'"
     ) from _e
 
+from . import AudioError, ConfigError
 from .config import TtsConfig
-from .tts import _normalize_language, build_tts, synthesise_to_file
+from .tts import _normalize_language, build_tts, check_language, synthesise_to_file
 from .utils import run_cli as _run_cli
 
 logger = logging.getLogger(__name__)
+
+
+class SynthesisRequest(BaseModel):
+    text: str = Field(min_length=1)
+    lang: str = "eng"
+    speed: float = Field(1.0, gt=0, allow_inf_nan=False)
+    speaker_id: int = Field(0, ge=0)
 
 
 # ── App state ─────────────────────────────────────────────────────────────────
@@ -113,30 +122,36 @@ async def synthesize(request: Request):
     """Synthesize `text` and return WAV audio.
 
     Body: {"text": str, "lang": str = "eng", "speed": float = 1.0, "speaker_id": int = 0}
+    Status 422 for anything else, for an unsupported language, and for a text of
+    which the voice can speak nothing.
     """
-    body = await request.json()
-    text = body.get("text", "")
-    lang = body.get("lang", "eng")
-    speed = float(body.get("speed", 1.0))
-    speaker_id = int(body.get("speaker_id", 0))
-
-    if not text:
-        raise HTTPException(status_code=422, detail="'text' is required")
+    # Not a FastAPI body parameter: that rejects JSON sent without its Content-Type.
+    try:
+        body = SynthesisRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        detail = exc.errors(include_url=False, include_context=False, include_input=False)
+        raise HTTPException(status_code=422, detail=detail) from exc
+    try:
+        check_language(body.lang)
+    except ConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     cache: _TtsCache = request.app.state.tts_cache
     loop = asyncio.get_event_loop()
 
     try:
-        tts = await loop.run_in_executor(None, cache.get, lang)
+        tts = await loop.run_in_executor(None, cache.get, body.lang)
         cfg = TtsConfig(
-            model_dir="", language=lang, speaker_id=speaker_id, speed=speed,
+            model_dir="", language=body.lang, speaker_id=body.speaker_id, speed=body.speed,
             output="", play=False, no_save=True, num_threads=cache.num_threads,
         )
         samples, sample_rate = await loop.run_in_executor(
-            None, synthesise_to_file, tts, text, cfg,
+            None, synthesise_to_file, tts, body.text, cfg,
         )
     except HTTPException:
         raise
+    except AudioError as exc:       # the voice can speak nothing of the text
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

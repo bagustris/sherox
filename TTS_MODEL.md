@@ -6,18 +6,28 @@
 
 | `--lang` | Backend | Model / Voice | Sample Rate | Notes |
 |---------|---------|---------------|-------------|-------|
-| `eng` | `sherpa_onnx` | `vits-piper-en_US-amy-medium` | 22050 Hz | English US, Piper VITS, Amy, medium quality |
+| `eng` | `sherpa_onnx` | `vits-piper-en_US-amy-medium` | 22050 Hz | English US, Piper VITS, Amy, medium quality. Default |
 | `eng-kitten` | `kitten` | `kitten-nano-en-v0_8-int8` | 24000 Hz | English, Kitten TTS Nano v0.8, quantized, 8 speakers |
-| `deu` | `sherpa_onnx` | `vits-piper-de_DE-thorsten-medium` | 22050 Hz | German, Piper VITS, Thorsten, medium quality |
-| `fra` | `sherpa_onnx` | `vits-piper-fr_FR-upmc-medium` | 22050 Hz | French, Piper VITS, UPMC, medium quality |
-| `spa` | `sherpa_onnx` | `vits-piper-es_ES-mls_10246-medium` | 22050 Hz | Spanish, Piper VITS, MLS, medium quality |
-| `ind` | `sherpa_onnx` | `vits-piper-id_ID-news_tts-medium` | 22050 Hz | Indonesian, Piper VITS, medium quality |
+| `deu` | `sherpa_onnx` | `vits-piper-de_DE-thorsten-medium` | 22050 Hz | No sound with sherpa-onnx 2.0 (see below); use `deu-supertonic` |
+| `fra` | `sherpa_onnx` | `vits-piper-fr_FR-upmc-medium` | 22050 Hz | No sound with sherpa-onnx 2.0; use `fra-supertonic` |
+| `spa` | `sherpa_onnx` | `vits-piper-es_ES-mls_10246-medium` | 22050 Hz | No sound with sherpa-onnx 2.0; use `spa-supertonic` |
+| `ind` | `sherpa_onnx` | `vits-piper-id_ID-news_tts-medium` | 22050 Hz | No sound with sherpa-onnx 2.0; use `ind-supertonic` |
 | `zho` | `sherpa_onnx` | `vits-icefall-zh-aishell3` | 8000 Hz | Chinese Mandarin, VITS, AiShell3, 174 speakers |
 | `jpn` | `piper_plus` | `ja_JP-tsukuyomi-chan-medium` | 22050 Hz | Japanese via Piper Plus Tsukuyomi |
 
+sherpa-onnx 2.0, which sherox needs, no longer contains espeak-ng, the part that turned
+text into phonemes for the Piper and Kitten voices:
+
+- `eng` and `eng-kitten` now use the pronunciation dictionary and the number rules that
+  the sherpa-onnx authors publish. Words that are not in the dictionary, such as rare
+  names, are left out, and `John's` is read as "John S" or left out. `eng-supertonic`
+  reads every word.
+- There is no such dictionary for `deu`, `fra`, `spa` and `ind`: `sherox.tts` stops with
+  an error that names the Supertonic voice for the language.
+
 ## Supertonic-3 (shared multi-language model)
 
-A single shared model (`sherpa-onnx-supertonic-3-tts-int8-2026-05-11`, ~120 MB, 24000 Hz, 10 speakers) covers 25 additional languages plus an alternate Indonesian voice. Select a speaker with `--speaker-id 0-9`.
+A single shared model (`sherpa-onnx-supertonic-3-tts-int8-2026-05-11`, ~120 MB, 44100 Hz, 10 speakers) covers 25 additional languages plus a second voice set for six of the languages above. Select a speaker with `--speaker-id 0-9`.
 
 | `--lang` | ISO 639-1 | Description |
 |---------|-----------|--------------|
@@ -46,7 +56,12 @@ A single shared model (`sherpa-onnx-supertonic-3-tts-int8-2026-05-11`, ~120 MB, 
 | `tur` | `tr` | Turkish |
 | `ukr` | `uk` | Ukrainian |
 | `vie` | `vi` | Vietnamese |
-| `ind-supertonic` | `id` | Indonesian (alternative to the dedicated `ind` Piper model) |
+| `eng-supertonic` | `en` | English (alternative to `eng` and `eng-kitten`) |
+| `deu-supertonic` | `de` | German |
+| `fra-supertonic` | `fr` | French |
+| `spa-supertonic` | `es` | Spanish |
+| `ind-supertonic` | `id` | Indonesian |
+| `jpn-supertonic` | `ja` | Japanese (alternative to the dedicated `jpn` Piper Plus model) |
 
 Languages that already have a dedicated model above (`eng`, `deu`, `fra`, `spa`, `ind`, `zho`, `jpn`) keep their existing default and are **not** routed through Supertonic-3.
 
@@ -64,22 +79,18 @@ These are downloaded automatically on first use.
 
 | `--lang` | Archive | Extracted Directory | Main Model File | Extra Files |
 |---------|---------|---------------------|-----------------|------------|
-| `eng` | `vits-piper-en_US-amy-medium.tar.bz2` | `vits-piper-en_US-amy-medium` | `en_US-amy-medium.onnx` | `tokens.txt`, `espeak-ng-data/` |
-| `deu` | `vits-piper-de_DE-thorsten-medium.tar.bz2` | `vits-piper-de_DE-thorsten-medium` | `de_DE-thorsten-medium.onnx` | `tokens.txt`, `espeak-ng-data/` |
-| `fra` | `vits-piper-fr_FR-upmc-medium.tar.bz2` | `vits-piper-fr_FR-upmc-medium` | `fr_FR-upmc-medium.onnx` | `tokens.txt`, `espeak-ng-data/` |
-| `spa` | `vits-piper-es_ES-mls_10246-medium.tar.bz2` | `vits-piper-es_ES-mls_10246-medium` | `es_ES-mls_10246-medium.onnx` | `tokens.txt`, `espeak-ng-data/` |
-| `ind` | `vits-piper-id_ID-news_tts-medium.tar.bz2` | `vits-piper-id_ID-news_tts-medium` | `id_ID-news_tts-medium.onnx` | `tokens.txt`, `espeak-ng-data/` |
-| `zho` | `vits-icefall-zh-aishell3.tar.bz2` | `vits-icefall-zh-aishell3` | `model.onnx` | `tokens.txt`, `lexicon.txt` (no `espeak-ng-data/`) |
+| `eng` | `vits-piper-en_US-amy-medium.tar.bz2` | `vits-piper-en_US-amy-medium` | `en_US-amy-medium.onnx` | `tokens.txt`; shared: `models/lexicon-en-us.txt`, `models/english-tn/english_tn.fst` |
+| `zho` | `vits-icefall-zh-aishell3.tar.bz2` | `vits-icefall-zh-aishell3` | `model.onnx` | `tokens.txt`, `lexicon.txt` |
 
 ### Kitten TTS — `models/kitten/`
 
 | `--lang` | Archive | Extracted Directory | Main Model File | Extra Files |
 |---------|---------|---------------------|-----------------|------------|
-| `eng-kitten` | `kitten-nano-en-v0_8-int8.tar.bz2` | `kitten-nano-en-v0_8-int8` | `model.int8.onnx` | `voices.bin`, `tokens.txt`, `espeak-ng-data/` |
+| `eng-kitten` | `kitten-nano-en-v0_8-int8.tar.bz2` | `kitten-nano-en-v0_8-int8` | `model.int8.onnx` | `voices.bin`, `tokens.txt`, and the shared English files above |
 
 ### Supertonic-3 — `models/supertonic/`
 
-One shared archive backs all 25 languages listed above plus `ind-supertonic`.
+One shared archive backs all 25 languages listed above plus the voices whose name ends with `-supertonic`.
 
 | Archive | Extracted Directory | Files |
 |---------|---------------------|-------|
@@ -108,14 +119,14 @@ sherox.tts --text "こんにちは、今日は良い天気ですね。" --lang j
 By default, `sherox.tts` writes `output.wav`. Add `--play` to play the synthesized audio after saving it:
 
 ```bash
-sherox.tts --text "Halo dunia" --play
+sherox.tts --text "Hello world" --play
 ```
 
 For playback-only output, use either `--play --no-save` or `--play --output none`:
 
 ```bash
-sherox.tts --text "Halo dunia" --play --no-save
-sherox.tts --text "Halo dunia" --play --output none
+sherox.tts --text "Hello world" --play --no-save
+sherox.tts --text "Hello world" --play --output none
 ```
 
 ## Language Aliases

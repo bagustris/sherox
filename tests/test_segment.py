@@ -1,14 +1,17 @@
 import argparse
+import csv
 import urllib.request
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import numpy as np
 import pytest
+import soundfile as sf
 
 import sherox.segment as seg_module
 from sherox import ConfigError, SherpaError
 from sherox.config import SegmentConfig
+from sherox.predict import Segment, read_segments
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +108,7 @@ class TestValidateRuntimeArgs:
     def _args(self, **kwargs):
         defaults = dict(
             threshold=0.5, min_silence=0.5, min_speech=0.25,
-            sample_rate=16000, capture_rate=16000, threads=4,
+            sample_rate=16000, capture_rate=16000, threads=4, csv="", wav=None,
         )
         defaults.update(kwargs)
         return argparse.Namespace(**defaults)
@@ -345,7 +348,7 @@ class TestRunSegment:
             )
         mock_sf.write.assert_called_once()
 
-    def test_mic_level_bar_shown(self, capsys):
+    def test_mic_level_bar_shown(self, capsys, tty):
         vad = MagicMock()
         vad.empty.return_value = True
         cfg = SegmentConfig(show_mic_level=True)
@@ -394,9 +397,80 @@ class TestMain:
         vad.empty.return_value = True
         return vad
 
+    def _run(self, *argv, mic=()):
+        """Run main() with a stubbed VAD; return its config, the audio's length and rate."""
+        with patch("sys.argv", ["sherox.segment", *argv]), \
+             patch.object(seg_module, "_resolve_vad", return_value="silero_vad.onnx"), \
+             patch("sherox.segment.build_vad", return_value=self._make_vad()) as build_vad, \
+             patch("sherox.segment.mic_stream", return_value=iter(mic)), \
+             patch.object(seg_module, "run_segment") as run_segment:
+            seg_module.main()
+        _, audio, cfg = run_segment.call_args.args
+        samples = sum(len(chunk) for chunk in audio)
+        return cfg, samples, build_vad.call_args.args[0].sample_rate, run_segment.call_args.kwargs
+
+    def test_capture_rate_is_resampled_for_the_vad(self):
+        chunks = [np.zeros(4800, dtype=np.float32)] * 10
+        cfg, samples, vad_rate, kwargs = self._run("--mic", "--capture-rate", "48000", mic=chunks)
+        assert (samples, vad_rate, kwargs["sample_rate"]) == (16000, 16000, 16000)
+        assert cfg.show_mic_level is True
+
+    def test_any_wav_without_a_level_bar(self, tmp_path, capsys):
+        wav = tmp_path / "audio.wav"
+        sf.write(wav, np.zeros((44100, 2)), 44100)
+        cfg, samples, vad_rate, _ = self._run("--wav", str(wav))
+        assert (samples, vad_rate) == (16000, 16000)
+        assert cfg.show_mic_level is False
+        assert "2 channels" in capsys.readouterr().out
+
+    def test_unreadable_wav_is_reported(self, tmp_path, capsys):
+        (tmp_path / "audio.wav").write_text("not audio")
+        with pytest.raises(SystemExit) as e:
+            self._run("--wav", str(tmp_path / "audio.wav"))
+        assert e.value.code == 1
+        assert "Cannot read audio file" in capsys.readouterr().err
+
+    def _csv(self, tmp_path, *argv):
+        """Run main() on a WAV with two segments; return the path of the table."""
+        wav, table = tmp_path / "a, b.wav", tmp_path / "new" / "segments.csv"
+        sf.write(wav, np.zeros(48000), 16000)
+        vad = MagicMock()
+        vad.empty.side_effect = [False, True, False, True]          # the second one in flush()
+        type(vad).front = PropertyMock(side_effect=[
+            _make_seg(np.ones(8000), start=1600), _make_seg(np.ones(16008), start=16000)])
+        with patch("sys.argv", ["sherox.segment", "--wav", str(wav), "--csv", str(table), *argv]), \
+             patch.object(seg_module, "_resolve_vad", return_value="silero_vad.onnx"), \
+             patch("sherox.segment.read_wav", return_value=iter([np.zeros(1600, "float32")])), \
+             patch("sherox.segment.build_vad", return_value=vad):
+            seg_module.main()
+        return wav, table
+
+    def test_csv_for_predict_and_nkululeko(self, tmp_path, capsys):
+        wav, table = self._csv(tmp_path)
+        segments, _ = read_segments(str(table))
+        assert segments == [Segment(str(wav), 0.1, 0.6), Segment(str(wav), 1.0, 2.0005)]
+        assert capsys.readouterr().err == ""                        # no ignored columns
+        audformat = pytest.importorskip("audformat")                # Nkululeko's reader
+        index = audformat.utils.read_csv(table)
+        assert audformat.is_segmented_index(index)
+        assert [t.total_seconds() for t in index[1][1:]] == [1.0, 2.0005]
+
+    def test_csv_names_the_saved_files(self, tmp_path):
+        _, table = self._csv(tmp_path, "--output-dir", str(tmp_path / "out"))
+        header, *rows = csv.reader(table.open(encoding="utf-8"))
+        assert header == ["file", "start", "end", "segment_file"]
+        assert [Path(row[3]).name for row in rows] == ["segment_0000.wav", "segment_0001.wav"]
+        assert all(Path(row[3]).is_file() for row in rows)
+
+    def test_csv_needs_a_file(self, capsys):
+        with patch("sys.argv", ["sherox.segment", "--mic", "--csv", "s.csv"]), \
+             pytest.raises(SystemExit):
+            seg_module.main()
+        assert "--csv needs --wav" in capsys.readouterr().err
+
     def test_main_with_wav(self, tmp_path):
         wav = tmp_path / "audio.wav"
-        wav.touch()
+        sf.write(wav, np.zeros(1600), 16000)
         with patch("sys.argv", ["sherox.segment", "--wav", str(wav)]), \
              patch.object(seg_module, "_resolve_vad", return_value="silero_vad.onnx"), \
              patch("sherox.segment.build_vad", return_value=self._make_vad()), \
@@ -420,7 +494,7 @@ class TestMain:
 
     def test_main_with_output_dir(self, tmp_path):
         wav = tmp_path / "audio.wav"
-        wav.touch()
+        sf.write(wav, np.zeros(1600), 16000)
         out_dir = str(tmp_path / "segs")
         with patch("sys.argv", ["sherox.segment", "--wav", str(wav), "--output-dir", out_dir]), \
              patch.object(seg_module, "_resolve_vad", return_value="silero_vad.onnx"), \

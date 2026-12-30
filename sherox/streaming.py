@@ -6,14 +6,16 @@ import sys
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, Future
+from pathlib import Path
 from typing import Any, Callable, Deque, Generator, NamedTuple, Optional, Tuple
 
 import logging
 import numpy as np
 from rich.console import Console
 from rich.text import Text
-import shutil
 
+from .asr_engine import MIN_DECODE_S, split_for_whisper
+from .utils import clear_line, split_seconds, write_text_atomic
 from .utils import render_mic_level as _render_mic_level
 
 # ── Rich console (no markup auto-escaping needed; we build Text objects) ────
@@ -108,6 +110,9 @@ def _rich_print(
     ``Console(no_color=True)`` instance for plain-text output).
     """
     c = console if console is not None else _console
+    # Rich breaks lines at 80 columns when there is no terminal: keep redirected
+    # and piped transcripts at one line per segment.
+    soft_wrap = not c.is_terminal
     if speaker_id is not None:
         colour = _speaker_colour(speaker_id)
         t = Text()
@@ -116,9 +121,9 @@ def _rich_print(
             t.append(text, style=colour)
         else:
             t.append(f"{_PREFIX}{text}", style=colour)
-        c.print(t)
+        c.print(t, soft_wrap=soft_wrap)
     else:
-        c.print(f"{_PREFIX}{text}")
+        c.print(f"{_PREFIX}{text}", soft_wrap=soft_wrap)
 
 
 def _emit_segment(
@@ -175,6 +180,14 @@ class _ASRResult(NamedTuple):
     timestamps: list[float]
 
 
+class _Utterance(NamedTuple):
+    """A finished utterance of the online loop, waiting for its diarization."""
+    result: _ASRResult
+    diar_future: Optional[Future]
+    start_s: float
+    end_s: float
+
+
 class _PendingSegment(NamedTuple):
     asr_future: Future
     diar_future: Optional[Future]
@@ -197,10 +210,18 @@ def _run_asr(
     sample_rate: int,
 ) -> str:
     """Decode *samples* with an offline recognizer and return stripped text."""
+    return _run_asr_full(recognizer, samples, sample_rate).text
+
+
+def _run_asr_online(
+    recognizer: Any,
+    samples: np.ndarray,
+    sample_rate: int,
+) -> str:
+    """Decode all of *samples* with an online recognizer and return stripped text."""
     stream = recognizer.create_stream()
     stream.accept_waveform(sample_rate, samples)
-    recognizer.decode_stream(stream)
-    return stream.result.text.strip()
+    return _flush_tail(recognizer, stream, sample_rate)
 
 
 def _run_asr_full(
@@ -209,14 +230,21 @@ def _run_asr_full(
     sample_rate: int,
 ) -> _ASRResult:
     """Decode *samples* and return text + per-token timing (when available)."""
-    stream = recognizer.create_stream()
-    stream.accept_waveform(sample_rate, samples)
-    recognizer.decode_stream(stream)
-    result = stream.result
-    text = result.text.strip()
-    tokens: list[str] = list(getattr(result, "tokens", []) or [])
-    timestamps: list[float] = list(getattr(result, "timestamps", []) or [])
-    return _ASRResult(text=text, tokens=tokens, timestamps=timestamps)
+    texts: list[str] = []
+    tokens: list[str] = []
+    timestamps: list[float] = []
+    offset_s = 0.0
+    for piece in split_for_whisper(recognizer, samples, sample_rate):
+        if len(piece) >= MIN_DECODE_S * sample_rate:
+            stream = recognizer.create_stream()
+            stream.accept_waveform(sample_rate, piece)
+            recognizer.decode_stream(stream)
+            result = stream.result
+            texts.append(result.text.strip())
+            tokens += getattr(result, "tokens", []) or []
+            timestamps += [offset_s + t for t in getattr(result, "timestamps", []) or []]
+        offset_s += len(piece) / sample_rate
+    return _ASRResult(" ".join(filter(None, texts)), tokens, timestamps)
 
 
 def _run_asr_full_timed(
@@ -241,24 +269,18 @@ def _print_word_timestamps(tokens: list[str], timestamps: list[float]) -> None:
         return
     pairs = list(zip(tokens, timestamps, strict=False))
     parts = "  ".join(f"{t}@{ts:.2f}s" for t, ts in pairs)
-    _console.print(f"{_PREFIX}  [{parts}]", style="dim")
+    _console.print(f"{_PREFIX}  [{parts}]", style="dim", soft_wrap=not _console.is_terminal)
 
 
 # ── Subtitle / caption writers ───────────────────────────────────────────────
 
 def _fmt_srt_time(seconds: float) -> str:
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int((seconds % 1) * 1000)
+    h, m, s, ms = split_seconds(seconds)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 def _fmt_vtt_time(seconds: float) -> str:
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int((seconds % 1) * 1000)
+    h, m, s, ms = split_seconds(seconds)
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
@@ -276,8 +298,7 @@ def write_srt(
         lines.append(f"{_fmt_srt_time(start)} --> {_fmt_srt_time(end)}")
         lines.append(text)
         lines.append("")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines))
+    write_text_atomic(Path(path), "\n".join(lines))
 
 
 def write_vtt(
@@ -290,8 +311,7 @@ def write_vtt(
         lines.append(f"{_fmt_vtt_time(start)} --> {_fmt_vtt_time(end)}")
         lines.append(text)
         lines.append("")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines))
+    write_text_atomic(Path(path), "\n".join(lines))
 
 
 def write_txt(
@@ -299,9 +319,7 @@ def write_txt(
     path: str,
 ) -> None:
     """Write plain transcript text (one line per segment) to *path*."""
-    with open(path, "w", encoding="utf-8") as fh:
-        for _, _, text in subtitles:
-            fh.write(text + "\n")
+    write_text_atomic(Path(path), "".join(text + "\n" for _, _, text in subtitles))
 
 
 # ── Online (streaming) recogniser loop ──────────────────────────────────────
@@ -325,12 +343,15 @@ def run_streaming(
     Display strategy:
       - Partial hypotheses: overwrite the current terminal line with \\r
         (near-zero latency feedback, avoids line spam).  Suppressed when
-        *json_output* is ``True`` or *final_only* is ``True``.
-      - Finalized segments: printed on a new line when an endpoint is detected.
+        *json_output* is ``True``, *final_only* is ``True`` or stdout is not
+        a terminal.
+      - Finalized segments: printed on a new line when an endpoint is detected
+        and, for the last one, when the audio ends.
 
     When *diarization* is provided the accumulated audio for each utterance is
     sent to the diarization pipeline in a background thread so that it runs
-    concurrently with the next ASR utterance, keeping added latency near zero.
+    concurrently with the next ASR utterance. Utterances are printed in order,
+    each as soon as its speaker is known.
     Each speaker's output is colour-coded; when *show_speaker_tag* is ``True``
     a ``[Speaker N]`` prefix is also printed.
 
@@ -371,48 +392,51 @@ def run_streaming(
     executor: Optional[ThreadPoolExecutor] = (
         ThreadPoolExecutor(max_workers=1) if diarization is not None else None
     )
-    pending: Optional[Future] = None  # diarization future for the *previous* utterance
+    pending: Deque[_Utterance] = deque()
+    show_partials = not final_only and not json_output and sys.stdout.isatty()
 
-    def _submit_diarization(samples: np.ndarray) -> Optional[Future]:
-        if executor is None or diarization is None:  # pragma: no cover
-            return None
-        return executor.submit(diarization.process, samples)
+    def _queue_utterance(text: str, start_s: float, end_s: float) -> None:
+        """Queue a finished utterance; call before the stream is reset."""
+        tokens: list[str] = []
+        timestamps: list[float] = []
+        if word_timestamps:
+            full = recognizer.get_result_all(stream)
+            tokens, timestamps = list(full.tokens), list(full.timestamps)
+        diar_future = None
+        if executor is not None and audio_buf:
+            diar_future = executor.submit(diarization.process, np.concatenate(audio_buf))
+        pending.append(
+            _Utterance(_ASRResult(text, tokens, timestamps), diar_future, start_s, end_s)
+        )
 
-    def _flush_pending(pending_future: Optional[Future], pending_text: str, pending_start: float, pending_end: float) -> None:
-        """Print the pending utterance with its diarization label (if available)."""
-        if not pending_text:
-            return
-        final_text = pending_text
+    def _print_utterance(utt: _Utterance) -> None:
+        text = utt.result.text
         if punctuation is not None:
             try:
-                final_text = punctuation.add_punctuation(final_text)
+                text = punctuation.add_punctuation(text)
             except Exception as exc:
                 logging.debug("Punctuation failed: %s", exc)
         speaker_id = None
-        if pending_future is not None and pending_future.done():
+        if utt.diar_future is not None:
             try:
-                result = pending_future.result()
-                speaker_id = _dominant_speaker(result)
+                speaker_id = _dominant_speaker(utt.diar_future.result())
             except Exception as exc:
-                logging.debug(
-                    "Diarization failed for utterance %r: %s",
-                    final_text,
-                    exc,
-                    exc_info=True,
-                )
-        _emit_segment(final_text, pending_start, pending_end, speaker_id, show_speaker_tag, json_output, _out_console)
+                logging.debug("Diarization failed for utterance %r: %s", text, exc, exc_info=True)
+        if not json_output:
+            clear_line()
+        _emit_segment(text, utt.start_s, utt.end_s, speaker_id, show_speaker_tag, json_output, _out_console)
         if word_timestamps and not json_output:
-            result_obj = recognizer.get_result(stream)
-            _print_word_timestamps(
-                list(getattr(result_obj, "tokens", []) or []),
-                list(getattr(result_obj, "timestamps", []) or []),
-            )
+            _print_word_timestamps(utt.result.tokens, utt.result.timestamps)
         if subtitles is not None:
-            subtitles.append((pending_start, pending_end, final_text))
+            subtitles.append((utt.start_s, utt.end_s, text))
 
-    pending_text = ""
-    pending_start = 0.0
-    pending_end = 0.0
+    def _print_ready() -> bool:
+        """Print the utterances at the front of the queue whose diarization is done."""
+        printed = False
+        while pending and (pending[0].diar_future is None or pending[0].diar_future.done()):
+            _print_utterance(pending.popleft())
+            printed = True
+        return printed
 
     try:
         for chunk in audio_gen:
@@ -433,63 +457,37 @@ def run_streaming(
             if recognizer.is_endpoint(stream):
                 next_elapsed = elapsed_s + chunk_s
                 if text:
-                    if show_mic_level:
-                        try:
-                            width = shutil.get_terminal_size(fallback=(80, 20)).columns
-                        except OSError:
-                            width = 80
-                        sys.stdout.write("\r" + " " * width + "\r")
-                        sys.stdout.flush()
-                    _clear_line(last_partial)
-                    # Flush the previous utterance (diarization may now be done).
-                    _flush_pending(pending, pending_text, pending_start, pending_end)
-                    seg_start = utt_start_s
-                    seg_end = next_elapsed
-                    # Submit diarization for this utterance, but avoid queueing
-                    # multiple diarization tasks when using a single worker.
-                    if diarization is not None and audio_buf:
-                        seg_audio = np.concatenate(audio_buf)
-                        if pending is None or pending.done():
-                            pending = _submit_diarization(seg_audio)
-                            pending_text = text
-                            pending_start = seg_start
-                            pending_end = seg_end
-                        else:
-                            # Diarization worker is still busy; skip diarization
-                            # for this utterance and flush plain text immediately.
-                            _flush_pending(None, text, seg_start, seg_end)
-                            pending_text = ""
-                    else:
-                        pending = None
-                        pending_text = text
-                        pending_start = seg_start
-                        pending_end = seg_end
-                        _flush_pending(None, pending_text, pending_start, pending_end)
-                        pending_text = ""
+                    _queue_utterance(text, utt_start_s, next_elapsed)
+                    if show_partials:
+                        clear_line()
                 recognizer.reset(stream)
                 utt_start_s = next_elapsed
                 audio_buf.clear()
                 last_partial = ""
-            elif text != last_partial:
-                if not final_only and not json_output:
-                    sys.stdout.write(f"\r{_PREFIX}{text}")
-                    sys.stdout.flush()
-                    last_partial = text
-                else:
-                    last_partial = ""
+            elif show_partials and text != last_partial:
+                sys.stdout.write(f"\r{_PREFIX}{text}")
+                sys.stdout.flush()
+                last_partial = text
+
+            if _print_ready():
+                last_partial = ""       # draw the current partial again
 
             elapsed_s += chunk_s
 
     except KeyboardInterrupt:
         pass
     finally:
-        _flush_tail(recognizer, stream, sample_rate, last_partial,
-                    json_output=json_output, console=_out_console,
-                    start_s=utt_start_s, end_s=elapsed_s)
-        # Flush the last pending diarization result.
-        _flush_pending(pending, pending_text, pending_start, pending_end)
+        # The audio rarely ends with enough silence for an endpoint.
+        tail = _flush_tail(recognizer, stream, sample_rate)
+        if tail:
+            _queue_utterance(tail, utt_start_s, elapsed_s)
+        while pending:
+            _print_utterance(pending.popleft())
         if executor is not None:
             executor.shutdown(wait=True)
+        if not json_output:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
 
 
 # ── Offline VAD-segmented loop ───────────────────────────────────────────────
@@ -498,7 +496,7 @@ def run_offline_vad_streaming(
     recognizer: Any,
     vad: Any,
     audio_gen: Generator[np.ndarray, None, None],
-    sample_rate: int = 48000,
+    sample_rate: int = 16000,
     show_mic_level: bool = False,
     diarization: Any = None,
     show_speaker_tag: bool = False,
@@ -576,12 +574,7 @@ def run_offline_vad_streaming(
             except Exception as exc:
                 logging.debug("Diarization failed: %s", exc, exc_info=True)
         if not json_output:
-            try:
-                width = shutil.get_terminal_size(fallback=(80, 20)).columns
-            except OSError:
-                width = 80
-            sys.stdout.write("\r" + " " * width + "\r")
-            sys.stdout.flush()
+            clear_line()
         _emit_segment(text, seg.start_s, seg.end_s, speaker_id, show_speaker_tag, json_output, _out_console)
         if word_timestamps and not json_output:
             _print_word_timestamps(asr_result.tokens, asr_result.timestamps)
@@ -604,6 +597,7 @@ def run_offline_vad_streaming(
         while pending:
             _print_result(pending.popleft())
 
+    vad.reset()     # segment times count from the start of audio_gen
     try:
         for chunk in audio_gen:
             elapsed_s += len(chunk) / sample_rate
@@ -639,8 +633,9 @@ def run_offline_vad_streaming(
             _submit(samples, start_s, end_s)
         executor.shutdown(wait=True)
         _drain_all()
-        sys.stdout.write("\n")
-        sys.stdout.flush()
+        if not json_output:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
 
 
 def _decode_and_print(
@@ -668,50 +663,14 @@ def _decode_and_print(
         speaker_id = None
 
     if text:
-        try:
-            width = shutil.get_terminal_size(fallback=(80, 20)).columns
-        except OSError:
-            width = 80
-        sys.stdout.write("\r" + " " * width + "\r")
-        sys.stdout.flush()
+        clear_line()
         _rich_print(text, speaker_id, show_speaker_tag=show_speaker_tag)
 
 
-def _clear_line(partial: str) -> None:
-    """Overwrite the partial hypothesis line with spaces to prevent leftover text."""
-    if partial:
-        width = len(_PREFIX) + len(partial)
-        sys.stdout.write(f"\r{' ' * width}\r")
-        sys.stdout.flush()
-
-
-def _flush_tail(
-    recognizer: Any,
-    stream: Any,
-    sample_rate: int,
-    last_partial: str,
-    json_output: bool = False,
-    console: Optional[Console] = None,
-    start_s: float = 0.0,
-    end_s: float = 0.0,
-) -> None:
-    """Flush any audio left in the recognizer pipeline after the loop ends.
-
-    *json_output*: when ``True``, emit the tail segment as a JSON line.
-    *console*: override the default module-level console (e.g. no-colour variant).
-    *start_s*: utterance start time in seconds (set to ``utt_start_s``).
-    *end_s*: elapsed time at loop exit in seconds (used as the segment end).
-    """
+def _flush_tail(recognizer: Any, stream: Any, sample_rate: int) -> str:
+    """Decode the audio still in the recognizer pipeline and return the stream's text."""
     tail = np.zeros(int(sample_rate * 0.5), dtype=np.float32)
     stream.accept_waveform(sample_rate, tail)
     while recognizer.is_ready(stream):
         recognizer.decode_stream(stream)
-    text = recognizer.get_result(stream).strip()
-    if text:
-        c = console if console is not None else _console
-        _clear_line(last_partial)
-        _emit_segment(text, start_s, end_s, None, False, json_output, c)
-    if not json_output:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-
+    return recognizer.get_result(stream).strip()

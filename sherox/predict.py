@@ -211,7 +211,8 @@ def read_segments(path: str) -> tuple[list[Segment], list[dict[str, str]]]:
     """Read a segment CSV; returns the segments and the identifying columns."""
     header, table = _read_csv(path, "Segment file")
     # Also accepts "file, start, end": a limit must not get lost over a space.
-    header = [name.strip() for name in header]
+    # audiokit's segment tables call the first column source_file.
+    header = ["file" if name.strip() == "source_file" else name.strip() for name in header]
     index = {name: i for i, name in enumerate(header) if name in _ID_COLUMNS}
     if "file" not in index or len(index) != sum(name in _ID_COLUMNS for name in header):
         raise ConfigError(f"{path}: expected the columns file, start and end, each once")

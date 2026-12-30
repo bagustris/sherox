@@ -40,9 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recordings with VoxCommunis word boundaries (`--common-voice`, `--language`).
 - `sherox.align --language ja`: Japanese forced alignment with a hiragana
   wav2vec2 CTC model (auto-downloaded, ~317 MB). Unspaced text is segmented
-  into words, and kanji, katakana, numbers and dates are converted to their
-  reading; `--pretokenized` keeps existing spaces. Install with the new optional extra
-  `sherox[align-ja]`.
+  into words, and kanji, katakana, numbers, dates and common counters (4時 よじ,
+  1本 いっぽん) are converted to their reading; `--pretokenized` keeps existing
+  spaces. Install with the new optional extra `sherox[align-ja]`.
 - `sherox.predict` and `sherox.bundle.OnnxBundle`: classification and regression
   from named feature vectors with a portable ONNX bundle exported by another
   tool, such as Nkululeko (#20). The bundle's manifest, checksums, graph inputs
@@ -62,8 +62,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sherox.predict_server`: HTTP API for one ONNX bundle with `/predict` (feature
   vectors), `/predict/audio` and `/health` (#20).
 
+- WAV, FLAC, OGG and MP3 files of any sample rate and channel count in `sherox.asr`,
+  `sherox.segment`, `sherox.align`, `sherox.kws`, `sherox.wake`, `sherox.lid`,
+  `sherox.sid` and the ASR servers. Channels are mixed to mono with a notice; stereo
+  was an error, or only the first channel was used. `sherox.predict` still accepts
+  exactly what its bundle declares.
+- `sherox.server`: a WebSocket client can send `{"type": "stop"}` to get the text of
+  its last words, followed by `{"type": "done"}`. The demo page does this.
+- `sherox.segment --csv PATH`: writes the segments of a file as a table with the
+  columns `file`, `start` and `end` (and `segment_file` with `--output-dir`), which
+  `sherox.predict --segments` and Nkululeko read. `sherox.predict --segments` also
+  accepts `source_file` instead of `file`, as in the tables of `audiokit`.
+- `sherox.lid --wav` takes several files, and `--json` prints one line per file, e.g.
+  `{"file": "a.wav", "language": "en", "name": "English"}`.
+- Optional extra `sherox[kws]` (sentencepiece), needed for plain-text keywords.
+- `sherox.tts`: the Supertonic voices `eng-supertonic`, `deu-supertonic`, `fra-supertonic`
+  and `spa-supertonic`.
+- `sherox.predict` checks the output `shape` of a bundle against the graph, accepts
+  every capitalization of `level` (openSMILE writes `Functionals`), and refuses bundles
+  with several targets (#20).
+
 ### Changed
+- `sherox.asr` and `sherox.server` stop with an error when there is no default model
+  for a `--language` or `--model-type`, instead of using an English one; pass
+  `--model-dir`. `--model-type sense_voice` has its own default directory. Earlier
+  versions put SenseVoice into `models/parakeet-tdt-0.6b-v2-int8`; if you used it
+  without `--model-dir`, delete that directory. `sherox.asr_server` answers 422 for an
+  unsupported `lang`, and languages with the same model share it in memory.
+- Languages with a streaming-only model (`id`, `zh`, `ar`, `ru`, `th`, `vi`) use the
+  streaming pipeline also with `--offline` and in `sherox.asr_server`, where they
+  always failed.
+- `sherox.asr --output-dir`: input files with the same name also get the name of their
+  folder (`spk1_a.txt`, `spk2_a.txt`) instead of overwriting each other.
 - `sherox.align` downloads the English model from a pinned revision.
+- `sherox.wake --wav` with an empty file is an error, as in the other commands.
+- `sherox.tts_server` answers 422 instead of 500 for invalid requests and unsupported
+  languages, and also for a `speed` of 0 or less, which was accepted.
+- `sherox.tts --lang deu`, `fra`, `spa` and `ind` stop with an error that names the
+  Supertonic voice to use. sherpa-onnx 2.0 removed espeak-ng, without which these voices
+  make no sound.
+- `sherox[tts-ja]` installs `piper-plus` 1.x; `sherox.tts` cannot use 2.x.
 - Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja
   export, which uses TDT and `decoder_state_dim`); `uv.lock` updated to 2.0.4.
 - Model archive downloads are now serialized per archive with a lock file
@@ -73,14 +111,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   single rename, so an interrupted download never leaves a half-extracted model
   directory that later runs would accept.
 - `download_file` now times out stalled connections (60 s), fails when a
-  transfer ends short of the advertised size (the partial file is kept so a
-  retry resumes), and accepts `to_stderr=True` to keep stdout clean.
+  transfer ends short of the advertised size (the partial file is kept as
+  `<name>.part` so a retry resumes), and accepts `to_stderr=True` to keep stdout clean.
 
 ### Fixed
 - Text in square brackets is no longer lost from console output: messages
   showed `song [live].wav` as `song .wav`, a path containing `[/x]` crashed
   with a rich `MarkupError` instead of the real error, speaker names were cut
   the same way, and `sherox list-models` dropped `[align]` from the install hint.
+- `sherox.asr` output files: the last utterance of a streaming run was missing, times
+  of the second and later files of an `--offline` batch were shifted, `--offline --pipe
+  --output` wrote nothing, and an `--output` folder that did not exist lost the
+  transcript. SRT and VTT times were often 1 ms too low.
+- `--capture-rate 48000` ended `sherox.asr`, `sherox.segment`, `sherox.sid` and
+  `sherox.lid` as soon as the voice detection model was loaded.
+- Whisper dropped everything after the first 30 s of a long segment or upload.
+- Streaming mode: `--word-timestamps` printed nothing, and `--diarization` showed no
+  speakers for files.
+- Redirected or piped transcripts have one line per segment, without the level bar and
+  its control characters, and `--json` has no blank lines. Characters that the console's
+  encoding lacks (Japanese Windows) are printed as `?` instead of ending the program.
+- `sherox.asr --json` printed the progress of a model download between the JSON lines.
+- `sherox.lid` crashed on a file with only a few samples; the language is now `unknown`.
+- An interrupted model download, extraction or copy into the shared cache was taken for
+  a complete model by later runs. If a model file from an earlier version is damaged
+  ("Protobuf parsing failed"), delete it once.
+- A relative `SHEROX_CACHE_DIR` gave broken links.
+- After the shared model cache was deleted, downloading a model again ended with a
+  `NotADirectoryError`.
+- `sherox.server` and `sherox.asr_server`: an upload without samples crashed the server,
+  and a file that is not audio gave status 500 instead of 422.
+- Demo page: the microphone never started, and the page was missing from installed
+  packages.
+- `sherox.kws`: `--keywords` ended with a `ModuleNotFoundError` on a normal install (now
+  it says how to install `sherox[kws]`), a plain-text `--keywords-file` ended the program
+  without a result, the first run failed when there was no `models/` folder, and a keyword
+  at the very end of a file was not detected.
+- `sherox.tts` wrote a file without sound for English (`eng`, the default, and
+  `eng-kitten`) with sherpa-onnx 2.0. These voices now use the pronunciation dictionary
+  and number rules of the sherpa-onnx project, downloaded on first use; words that the
+  dictionary lacks, such as rare names, are left out. A text without any known word is
+  an error (status 422 in `sherox.tts_server`).
+- `sherox.tts` with Supertonic voices no longer pauses inside numbers and web addresses
+  (`3.14`, `example.com`), and `sherox.tts_server` loads the `eng-kitten` model only once.
+- `sherox.sid --enroll "John Smith"`: a name with spaces made the speaker file unreadable.
+  Entries are now written with a tab between name and path; old files still work.
+  `--enroll-mic` with a speaker file in a new folder lost the recording.
+- Unreadable or missing audio files give a one-line error in `sherox.kws` and
+  `sherox.wake` too, instead of a traceback.
+- `sherox list-models` names the Japanese voice that is really used, and Japanese among
+  the Supertonic languages.
+- README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
 

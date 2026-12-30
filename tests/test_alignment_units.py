@@ -135,6 +135,7 @@ class TestMorae:
 class TestAmbiguousReadings:
     @pytest.mark.parametrize("word, ambiguous", [
         ("何", True), ("明日", True), ("日本", True), ("3時", True),
+        ("7時", True), ("七時", True), ("10分", True), ("十分", True),
         ("東京", False), ("学校へ", False), ("カメラ", False), ("ありがとう。", False),
     ])
     def test_real_dictionary(self, word, ambiguous):

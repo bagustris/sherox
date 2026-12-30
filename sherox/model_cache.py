@@ -18,11 +18,13 @@ from typing import Callable
 
 
 def cache_root() -> Path:
+    """Return the cache directory as an absolute path: a relative symlink target
+    would count from the link's own folder, not from the working directory."""
     override = os.environ.get("SHEROX_CACHE_DIR")
     if override:
-        return Path(override)
-    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "sherox" / "models"
+        return Path(override).expanduser().absolute()
+    base = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
+    return Path(base).expanduser().absolute() / "sherox" / "models"
 
 
 def _cache_key(project_dir: Path, model_type: str) -> str:
@@ -90,12 +92,23 @@ def migrate(project_dir: Path, model_type: str = "") -> None:
             # project_dir and the cache root are on different filesystems
             # (e.g. Docker overlay mounts) — rename() can't do a cross-device
             # move, so copy the bytes across and drop the original.
-            try:
-                shutil.copytree(project_dir, cached)
-            except FileExistsError:
-                pass  # a concurrent migrate() populated it first
+            _copy_model(project_dir, cached)
             shutil.rmtree(project_dir)
     _relink(project_dir, cached)
+
+
+def _copy_model(src: Path, dst: Path) -> None:
+    """Copy a model directory. `dst` appears only when the copy is complete,
+    because every caller takes an existing directory for a whole model."""
+    tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
+    try:
+        shutil.copytree(src, tmp)
+        tmp.rename(dst)
+    except OSError:
+        if not dst.is_dir():    # else a concurrent process was faster
+            raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _relink(project_dir: Path, cached_dir: Path) -> None:
@@ -121,7 +134,7 @@ def _relink(project_dir: Path, cached_dir: Path) -> None:
         # Symlinks aren't available (e.g. no Developer Mode on Windows,
         # or a filesystem like FAT32/exFAT that doesn't support them) —
         # fall back to a real copy so the model is still usable.
-        shutil.copytree(cached_dir, project_dir)
+        _copy_model(cached_dir, project_dir)
 
 
 def ensure_model(model_dir: str, model_type: str, download_fn: Callable[[str, str], None]) -> str:

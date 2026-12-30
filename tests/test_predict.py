@@ -141,6 +141,10 @@ def edit_manifest(path, change):
     (path / "manifest.json").write_text(json.dumps(manifest))
 
 
+def _probabilities_shape(manifest, shape):
+    manifest["onnx"]["outputs"][1]["shape"] = shape
+
+
 def replace_model(path, data):
     (path / "model.onnx").write_bytes(data)
     edit_manifest(path, lambda m: m["checksums"].update(
@@ -442,6 +446,15 @@ class TestManifest:
         (lambda m: m["prediction"].update(output="label"), "has role 'label'"),
         (lambda m: m["prediction"].update(source="value"), "'source'"),
         (lambda m: m.pop("prediction"), "missing 'prediction'"),
+        (lambda m: m.update(targets=["emotion", "age"]), "several targets"),
+        (lambda m: m.update(target=["emotion", "age"]), "'target' .* must be of type str"),
+        (lambda m: _probabilities_shape(m, [None, 7]), r"does not match \[batch, 3\]"),
+        (lambda m: _probabilities_shape(m, [None]), r"does not match \[batch, 3\]"),
+        (lambda m: _probabilities_shape(m, [2, 3]), r"does not match \[batch, 3\]"),
+        (lambda m: _probabilities_shape(m, ["x", 3]), "integers or null"),
+        (lambda m: _probabilities_shape(m, [None, True]), "integers or null"),
+        (lambda m: m["onnx"]["outputs"][0].update(shape=[None, 3]), r"does not match \[batch, 1\]"),
+        (lambda m: m["onnx"]["outputs"][0].update(shape=[None, 1]), "Graph output 'label' has shape"),
         (lambda m: m["preprocessing"].update(external=["pca"]), "outside the ONNX graph"),
         (lambda m: m["preprocessing"].update(embedded=["impute_zero"]), "'standard' scaling"),
     ])
@@ -449,6 +462,25 @@ class TestManifest:
         edit_manifest(clf_dir, change)
         with pytest.raises(ConfigError, match=message):
             OnnxBundle(clf_dir).predict(X_TEST, COLUMNS)
+
+    @pytest.mark.parametrize("change", [
+        lambda m: _probabilities_shape(m, [None, 3]),
+        lambda m: _probabilities_shape(m, [None, None]),
+        lambda m: _probabilities_shape(m, None),
+        lambda m: m["onnx"]["outputs"][0].update(shape=[None]),
+        lambda m: m.update(targets=["emotion"]),
+        lambda m: m.update(targets=None),
+        lambda m: m.pop("target"),
+    ])
+    def test_accepted(self, clf_dir, change):
+        edit_manifest(clf_dir, change)
+        assert OnnxBundle(clf_dir).predict(X_TEST, COLUMNS).predictions
+
+    def test_output_shape_of_a_fixed_batch(self, tmp_path, regressor):
+        path = write_bundle(tmp_path / "b", regressor, task="regression", batch=1,
+                            outputs=[{**_out("variable", "value"), "shape": [1, 1]}],
+                            prediction={"source": "value", "output": "variable"})
+        assert len(OnnxBundle(path).predict(X_TEST, COLUMNS).predictions) == len(X_TEST)
 
     def test_unknown_keys_and_minor_versions_are_accepted(self, clf_dir):
         edit_manifest(clf_dir, lambda m: m.update(

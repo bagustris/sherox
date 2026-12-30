@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from . import ConfigError
+from .audio import SAMPLE_RATE
 from .config import Config
 
 _SHERPA_ONNX_IMPORT_ERROR = (
@@ -110,6 +112,12 @@ _OFFLINE_SENSE_VOICE = {"sense_voice"}
 _OFFLINE_MOONSHINE = {"moonshine"}
 _OFFLINE_FIRE_RED_ASR = {"fire_red_asr"}
 _OFFLINE_COHERE_TRANSCRIBE = {"cohere_transcribe"}
+
+# Seconds. Shorter audio holds no word, and sherpa-onnx crashes the process when
+# an offline model gets none at all.
+MIN_DECODE_S = 0.1
+# Seconds. Whisper ignores what comes after the first 30 s of its input.
+WHISPER_MAX_S = 28
 
 _ENDPOINT = dict(
     enable_endpoint_detection=True,
@@ -346,17 +354,25 @@ def transcribe_buffer(cfg: Config, audio: np.ndarray, sample_rate: int) -> Simpl
     """
     audio = np.asarray(audio, dtype=np.float32)
     if cfg.offline:
+        out = SimpleNamespace(text="", tokens=[], timestamps=[], durations=[])
+        if len(audio) < MIN_DECODE_S * sample_rate:
+            return out
         recognizer = build_offline_recognizer(cfg)
-        stream = recognizer.create_stream()
-        stream.accept_waveform(sample_rate, audio)
-        recognizer.decode_stream(stream)
-        result = stream.result
-        return SimpleNamespace(
-            text=result.text,
-            tokens=list(result.tokens),
-            timestamps=list(result.timestamps),
-            durations=list(getattr(result, "durations", []) or []),
-        )
+        texts: list[str] = []
+        offset_s = 0.0
+        for piece in split_for_whisper(recognizer, audio, sample_rate):
+            if len(piece) >= MIN_DECODE_S * sample_rate:
+                stream = recognizer.create_stream()
+                stream.accept_waveform(sample_rate, piece)
+                recognizer.decode_stream(stream)
+                result = stream.result
+                texts.append(result.text)
+                out.tokens += result.tokens
+                out.timestamps += [offset_s + t for t in result.timestamps]
+                out.durations += getattr(result, "durations", []) or []
+            offset_s += len(piece) / sample_rate
+        out.text = texts[0] if len(texts) == 1 else " ".join(t.strip() for t in texts if t.strip())
+        return out
 
     recognizer = build_recognizer(cfg)
     stream = recognizer.create_stream()
@@ -373,13 +389,46 @@ def transcribe_buffer(cfg: Config, audio: np.ndarray, sample_rate: int) -> Simpl
     )
 
 
+def split_for_whisper(
+    recognizer: Any, samples: np.ndarray, sample_rate: int
+) -> list[np.ndarray]:
+    """Cut audio that is too long for one Whisper decode; other models get it whole.
+
+    Cuts at the quietest moment of the last 5 s before the limit. The VAD's
+    maximum duration is no guarantee: it still waits for a short pause.
+    """
+    if not recognizer.config.model_config.whisper.encoder:
+        return [samples]
+    frame = sample_rate // 10
+    limit, search = WHISPER_MAX_S * 10 * frame, 50 * frame
+    pieces = []
+    while len(samples) > limit:
+        frames = samples[limit - search : limit].reshape(-1, frame)
+        quietest = int((frames ** 2).sum(axis=1).argmin())
+        cut = limit - search + quietest * frame + frame // 2
+        pieces.append(samples[:cut])
+        samples = samples[cut:]
+    return [*pieces, samples]
+
+
+def check_vad_rate(sample_rate: int) -> None:
+    """Raise ConfigError for a rate that the VAD models cannot take: they end the process."""
+    if sample_rate != SAMPLE_RATE:
+        raise ConfigError(
+            f"Voice detection needs a sample rate of {SAMPLE_RATE} Hz, got {sample_rate}. "
+            "Leave --sample-rate at its default; audio files are resampled to it."
+        )
+
+
 def build_vad(cfg: Config):
     """Build a VAD (Silero or Ten-VAD) for segmenting live audio into utterances.
 
     Required for offline models because they cannot decode incrementally —
     the VAD accumulates audio until silence is detected, then the full
-    segment is sent to the offline recognizer.
+    segment is sent to the offline recognizer. It only takes 16 kHz audio;
+    use audio.resample_stream() for other capture rates.
     """
+    check_vad_rate(cfg.sample_rate)
     if not cfg.vad_model:
         raise ValueError(
             "cfg.vad_model path is empty — the resolved VAD model path must be set "

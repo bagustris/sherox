@@ -3,13 +3,25 @@ import io
 import os
 import stat
 import sys
+import tarfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from sherox import ConfigError, SherpaError
-from sherox.utils import download_file, write_stdout, write_text_atomic
+from sherox.utils import (
+    clear_line,
+    download_file,
+    extract_archive,
+    print_errors,
+    render_mic_level,
+    run_cli,
+    split_seconds,
+    write_stdout,
+    write_text_atomic,
+)
 
 
 class TestDownloadFile:
@@ -56,7 +68,7 @@ class TestDownloadFile:
         url = "http://example.com/test.txt"
 
         # Create partial file with existing content
-        dest.write_bytes(b"existing")
+        (tmp_path / "test.txt.part").write_bytes(b"existing")
 
         mock_response = MagicMock()
         mock_response.status = 206
@@ -74,6 +86,7 @@ class TestDownloadFile:
 
         # Verify file was appended to, not overwritten
         assert dest.read_bytes() == b"existingchunk"
+        assert list(tmp_path.iterdir()) == [dest]
 
     def test_handles_missing_content_length(self, tmp_path):
         """Test that download works when Content-Length is missing."""
@@ -110,7 +123,20 @@ class TestDownloadFileRobustness:
         with patch("urllib.request.urlopen", return_value=resp):
             with pytest.raises(SherpaError, match="incomplete"):
                 download_file("http://example.com/f", dest)
-        assert dest.read_bytes() == b"abc"      # kept so a retry can resume
+        # Callers take an existing dest for a complete file; the part is for a retry.
+        assert not dest.exists()
+        assert (tmp_path / "f.bin.part").read_bytes() == b"abc"
+
+    @pytest.mark.parametrize("failure", [TimeoutError("timed out"), KeyboardInterrupt()])
+    def test_interrupted_download_leaves_dest_alone(self, tmp_path, failure):
+        dest = tmp_path / "f.bin"
+        dest.write_bytes(b"old")
+        resp = _response([b"abc", failure], {"Content-Length": "10"})
+        with patch("urllib.request.urlopen", return_value=resp):
+            with pytest.raises((SherpaError, KeyboardInterrupt)):
+                download_file("http://example.com/f", dest)
+        assert dest.read_bytes() == b"old"
+        assert (tmp_path / "f.bin.part").read_bytes() == b"abc"
 
     def test_passes_a_finite_timeout(self, tmp_path):
         resp = _response([b"abc", b""], {"Content-Length": "3"})
@@ -125,6 +151,125 @@ class TestDownloadFileRobustness:
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "Downloading from" in captured.err and "100%" in captured.err
+
+
+def _make_archive(path, *names):
+    """Write a model archive in which each of *names* is a file with the text "new"."""
+    with tarfile.open(path, "w:bz2") as tf:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.size = 3
+            tf.addfile(info, io.BytesIO(b"new"))
+    return path
+
+
+class TestExtractArchive:
+    def test_publishes_the_model_directory(self, tmp_path):
+        archive = _make_archive(tmp_path / "a.tar.bz2", "model-2024/model.onnx", "model-2024/data/x")
+        extract_archive(archive, "model-2024", tmp_path / "model")
+        assert (tmp_path / "model" / "data" / "x").read_text() == "new"
+        assert list(tmp_path.iterdir()) == [tmp_path / "model"]
+
+    def test_adds_missing_files_to_an_existing_directory(self, tmp_path):
+        target = tmp_path / "model"
+        (target / "data").mkdir(parents=True)
+        (target / "model.onnx").write_text("cut")
+        (target / "mine.txt").write_text("keep")
+        archive = _make_archive(tmp_path / "a.tar.bz2", "m/model.onnx", "m/data/x")
+        extract_archive(archive, "m", target)
+        assert (target / "model.onnx").read_text() == "new"
+        assert (target / "data" / "x").read_text() == "new"
+        assert (target / "mine.txt").read_text() == "keep"
+        assert list(tmp_path.iterdir()) == [target]
+
+    def test_replaces_a_link_into_a_deleted_cache(self, tmp_path):
+        target = tmp_path / "m"
+        target.symlink_to(tmp_path / "deleted", target_is_directory=True)
+        extract_archive(_make_archive(tmp_path / "a.tar.bz2", "m/1"), "m", target)
+        assert (target / "1").read_text() == "new"
+        assert not target.is_symlink()
+
+    def test_interruption_leaves_no_directory(self, tmp_path, monkeypatch):
+        """Callers take an existing directory for a whole model."""
+        archive = _make_archive(tmp_path / "a.tar.bz2", "m/1", "m/2")
+
+        def extract_half(self, path, **kwargs):
+            (Path(path) / "m").mkdir()
+            (Path(path) / "m" / "1").write_text("new")
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(tarfile.TarFile, "extractall", extract_half)
+        with pytest.raises(KeyboardInterrupt):
+            extract_archive(archive, "m", tmp_path / "m")
+        assert list(tmp_path.iterdir()) == [archive]
+
+    def test_leftovers_of_a_killed_run_are_replaced(self, tmp_path):
+        archive = _make_archive(tmp_path / "a.tar.bz2", "m/1")
+        stale = tmp_path / ".a.tar.bz2.extract" / "m"
+        stale.mkdir(parents=True)
+        (stale / "old").touch()
+        extract_archive(archive, "m", tmp_path / "m")
+        assert [p.name for p in (tmp_path / "m").iterdir()] == ["1"]
+
+    def test_damaged_or_unexpected_archive(self, tmp_path):
+        archive = tmp_path / "a.tar.bz2"
+        archive.write_bytes(b"cut")
+        with pytest.raises(SherpaError, match="Extraction failed"):
+            extract_archive(archive, "m", tmp_path / "m")
+        _make_archive(archive, "other/1")
+        with pytest.raises(SherpaError, match="'m' not found"):
+            extract_archive(archive, "m", tmp_path / "m")
+        assert list(tmp_path.iterdir()) == [archive]
+
+    def test_member_outside_the_directory_is_not_written(self, tmp_path):
+        models = tmp_path / "models"
+        models.mkdir()
+        archive = _make_archive(models / "a.tar.bz2", "m/1", "../../evil")
+        with pytest.raises(SherpaError):
+            extract_archive(archive, "m", models / "m")
+        assert not (tmp_path / "evil").exists()
+
+
+class TestLevelBar:
+    def test_nothing_without_a_terminal(self, capsys):
+        render_mic_level(np.ones(160))
+        clear_line()
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("columns", [80, 30])
+    def test_stays_on_one_line(self, capsys, tty, monkeypatch, columns):
+        """Text that reaches the last column wraps, and the next redraw starts a new line."""
+        monkeypatch.setenv("COLUMNS", str(columns))
+        render_mic_level(np.ones(160))
+        clear_line()
+        out = capsys.readouterr().out
+        assert out.isascii()        # a block character cannot be encoded in cp932 or cp1252
+        _, bar, blank, end = out.split("\r")
+        assert len(bar) == len(blank) == columns - 1
+        assert "mic: #####" in bar
+        assert (blank.strip(), end) == ("", "")
+
+
+def test_split_seconds_carries_the_rounding():
+    assert split_seconds(0) == (0, 0, 0, 0)
+    assert split_seconds(2.3) == (0, 0, 2, 300)        # 2.3 % 1 is 0.29999999999999982
+    assert split_seconds(59.9996) == (0, 1, 0, 0)
+    assert split_seconds(3599.9999) == (1, 0, 0, 0)
+    assert split_seconds(100 * 3600 + 61.5) == (100, 1, 1, 500)
+
+
+def test_print_errors_prints_and_raises(capsys):
+    with pytest.raises(ConfigError), print_errors():
+        raise ConfigError("bad [value]")
+    assert capsys.readouterr().err == "[error] bad [value]\n"
+
+
+def test_run_cli_survives_characters_the_console_lacks(monkeypatch):
+    """The level bar and the dashes in messages ended the program on Japanese Windows."""
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp932"))
+    run_cli(lambda: print("0.5–1 █ 日本", flush=True))
+    assert raw.getvalue().decode("cp932") == "0.5?1 ? 日本\n"
 
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX file semantics")

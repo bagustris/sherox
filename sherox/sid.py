@@ -21,7 +21,8 @@ Usage:
 
     # --speaker-file defaults to speakers.txt (omitted above):
 
-Speaker file format (one 'name /absolute/path/wav' per line):
+Speaker file format (one 'name /absolute/path/wav' per line; a name with spaces
+needs a tab before the path):
     alice /path/to/alice1.wav
     alice /path/to/alice2.wav
     bob   /path/to/bob1.wav
@@ -47,8 +48,9 @@ from . import ConfigError
 from .asr_engine import _require_sherpa_onnx, build_vad
 from .utils import download_file as _download_file
 from .utils import render_mic_level as _render_mic_level
+from .utils import clear_line, print_errors
 from .utils import run_cli as _run_cli
-from .audio import mic_stream
+from .audio import SAMPLE_RATE, load_audio, mic_stream, resample_stream
 from .config import Config as _AsrConfig, SidConfig
 
 _console = Console()
@@ -134,6 +136,16 @@ def _validate_vad(project_dir: Path) -> str:
     return str(vad_path)
 
 
+def _parse_speaker_line(line: str) -> Tuple[str, str] | None:
+    """Return the name and WAV path of a (stripped) line, or None if one is missing.
+
+    A tab separates them; without one, as in files of earlier versions, the
+    first space does, and the name cannot contain spaces.
+    """
+    parts = [part.strip() for part in line.split("\t" if "\t" in line else None, 1)]
+    return (parts[0], parts[1]) if len(parts) == 2 else None
+
+
 def _load_speaker_file(path: str) -> Dict[str, List[str]]:
     p = Path(path)
     if not p.is_file():
@@ -152,12 +164,15 @@ def _load_speaker_file(path: str) -> Dict[str, List[str]]:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            parts = line.split(None, 1)
-            if len(parts) != 2:
+            entry = _parse_speaker_line(line)
+            if entry is None:
                 _error(f"Speaker file line {i}: expected 'name /path/to/wav', got: {line!r}")
-            name, wav_path = parts
+            name, wav_path = entry
             if not Path(wav_path).is_file():
-                _error(f"Speaker file line {i}: WAV not found: {wav_path}")
+                hint = ""
+                if "\t" not in line and " " in wav_path:
+                    hint = " (a name with spaces needs a tab before the path)"
+                _error(f"Speaker file line {i}: WAV not found: {wav_path}{hint}")
             speakers[name].append(wav_path)
     if not speakers:
         _error(f"Speaker file {path!r} is empty.")
@@ -179,9 +194,12 @@ def enroll_speaker(name: str, wav_paths: List[str], speaker_file: str) -> None:
 
     The file will contain::
 
-        alice /abs/path/alice1.wav
-        alice /abs/path/alice2.wav
+        alice\t/abs/path/alice1.wav
+        alice\t/abs/path/alice2.wav
     """
+    name = " ".join(name.split())
+    if not name:
+        _error("The speaker name must not be empty.")
     speaker_path = Path(speaker_file)
 
     # Read existing entries to detect duplicates.
@@ -192,9 +210,9 @@ def enroll_speaker(name: str, wav_paths: List[str], speaker_file: str) -> None:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                parts = line.split(None, 1)
-                if len(parts) == 2:
-                    existing.add((parts[0], parts[1]))
+                entry = _parse_speaker_line(line)
+                if entry is not None:
+                    existing.add(entry)
 
     speaker_path.parent.mkdir(parents=True, exist_ok=True)
     added = 0
@@ -207,7 +225,7 @@ def enroll_speaker(name: str, wav_paths: List[str], speaker_file: str) -> None:
             if key in existing:
                 _info(f"Skipping duplicate: {name} {abs_wav}")
                 continue
-            f.write(f"{name} {abs_wav}\n")
+            f.write(f"{name}\t{abs_wav}\n")
             existing.add(key)
             added += 1
 
@@ -241,16 +259,19 @@ def enroll_speaker_mic(
 
     speaker_path = Path(speaker_file)
     wav_dir = speaker_path.parent
+    wav_dir.mkdir(parents=True, exist_ok=True)      # before recording, which it would lose
 
     vad = build_vad(_make_sid_vad_cfg(
         vad_model, vad_threshold, vad_min_silence_duration,
-        vad_min_speech_duration, capture_rate,
+        vad_min_speech_duration, SAMPLE_RATE,
     ))
 
     _console.print(f"\n[bold yellow]Enrolling '{escape(name)}' from microphone.[/bold yellow]")
     _console.print("Press [bold]Ctrl+C[/bold] when done speaking.\n")
 
-    audio = mic_stream(capture_rate=capture_rate, chunk_size=chunk_size)
+    audio = resample_stream(
+        mic_stream(capture_rate=capture_rate, chunk_size=chunk_size), capture_rate, SAMPLE_RATE
+    )
     segments: list[np.ndarray] = []
 
     try:
@@ -293,7 +314,7 @@ def enroll_speaker_mic(
     try:
         for samples in segments:
             wav_path = _next_wav()
-            sf.write(str(wav_path), samples, samplerate=capture_rate)
+            sf.write(str(wav_path), samples, samplerate=SAMPLE_RATE)
             wav_paths.append(str(wav_path))
     except Exception:
         for p in wav_paths:
@@ -306,9 +327,8 @@ def enroll_speaker_mic(
 
 def _load_wav_flat(path: str) -> Tuple[np.ndarray, int]:
     """Load an audio file and return (float32 mono samples, sample_rate)."""
-    sf = _require_soundfile()
-    data, sr = sf.read(path, always_2d=True, dtype="float32")
-    return np.ascontiguousarray(data[:, 0]), sr
+    with print_errors():
+        return load_audio(path, info=_info), SAMPLE_RATE
 
 
 def _build_extractor(cfg: SidConfig):
@@ -376,20 +396,22 @@ def run_mic(cfg: SidConfig, speakers: Dict[str, List[str]]) -> None:
 
     vad = build_vad(_make_sid_vad_cfg(
         cfg.vad_model, cfg.vad_threshold, cfg.vad_min_silence_duration,
-        cfg.vad_min_speech_duration, cfg.capture_rate, cfg.num_threads,
+        cfg.vad_min_speech_duration, SAMPLE_RATE, cfg.num_threads,
     ))
 
     colour_map: Dict[str, str] = {}
     next_idx: List[int] = [0]
 
     def _process(samples: np.ndarray) -> None:
-        name = _identify(extractor, manager, samples, cfg.capture_rate, cfg.threshold)
+        name = _identify(extractor, manager, samples, SAMPLE_RATE, cfg.threshold)
         c = _colour_for(name, colour_map, next_idx)
-        sys.stdout.write(f"\r{' ' * 44}\r")
-        sys.stdout.flush()
+        clear_line()
         _console.print(f"{_PREFIX}[bold {c}]{escape(name)}[/bold {c}]")
 
-    audio = mic_stream(capture_rate=cfg.capture_rate, chunk_size=cfg.chunk_size)
+    audio = resample_stream(
+        mic_stream(capture_rate=cfg.capture_rate, chunk_size=cfg.chunk_size),
+        cfg.capture_rate, SAMPLE_RATE,
+    )
     _info("Listening on microphone — press Ctrl+C to stop.\n")
 
     try:
@@ -469,7 +491,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--sample-rate", type=int, default=16000,
-        help="Expected sample rate for WAV input (Hz)",
+        help="Unused: audio files are resampled to 16000 Hz",
     )
     parser.add_argument(
         "--capture-rate", type=int, default=16000, metavar="HZ",

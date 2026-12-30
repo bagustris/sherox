@@ -25,6 +25,9 @@ Keyword file format (plain text, one keyword per line)::
 
 Notes
 -----
+* Spelling keywords with the model's tokens needs ``sentencepiece``:
+  ``pip install 'sherox[kws]'``.  A keywords file that already contains the
+  tokens (``▁HE Y ▁S I RI``) works without it.
 * The default model is ``sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01``
   (English, ~3.3 MB, auto-downloaded on first run).
 * Keywords are **case-insensitive** at the specification level — the model
@@ -36,14 +39,16 @@ Notes
 from __future__ import annotations
 
 import argparse
-import sys
-import tarfile
 import tempfile
 import time
 from pathlib import Path
 
+import numpy as np
+
+from .audio import load_audio, mic_stream, resample_stream
 from .config import KwsConfig
-from .utils import _error, _info, download_file, render_mic_level, run_cli as _run_cli, safe_tar_members as _safe_tar_members
+from .utils import _error, _info, clear_line, download_file, extract_archive, print_errors, render_mic_level
+from .utils import run_cli as _run_cli
 
 # ── Model constants ───────────────────────────────────────────────────────────
 
@@ -66,13 +71,14 @@ def _require_sherpa_onnx():
         )
 
 
-def _require_sounddevice():
+def _require_sentencepiece():
     try:
-        import sounddevice as sd  # noqa: PLC0415
-        return sd
+        import sentencepiece  # noqa: PLC0415
+        return sentencepiece
     except ImportError:
         _error(
-            "sounddevice is not installed. Run: pip install sounddevice"
+            "sentencepiece is required to spell keywords for this model. "
+            "Install it with: pip install 'sherox[kws]'"
         )
 
 
@@ -90,25 +96,14 @@ def _validate_model(model_dir_override: str, project_dir: Path) -> Path:
     if model_dir.is_dir():
         return model_dir
 
-    archive = project_dir / "models" / f"{_MODEL_NAME}.tar.bz2"
+    models_dir = project_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    archive = models_dir / f"{_MODEL_NAME}.tar.bz2"
     _info(f"Downloading KWS model → {archive}")
     download_file(_MODEL_URL, archive)
 
     _info("Extracting…")
-    models_dir = project_dir / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        with tarfile.open(archive, "r:bz2") as tf:
-            if sys.version_info >= (3, 12):
-                tf.extractall(models_dir, filter="data")
-            else:
-                tf.extractall(models_dir, members=_safe_tar_members(tf, models_dir))
-    except Exception as exc:  # noqa: BLE001
-        _error(f"Extraction failed: {exc}")
-    archive.unlink(missing_ok=True)
-
-    if not model_dir.is_dir():
-        _error(f"Model directory not found after extraction: {model_dir}")
+    extract_archive(archive, _MODEL_NAME, model_dir)
     return model_dir
 
 
@@ -120,59 +115,57 @@ def _find(directory: Path, pattern: str) -> Path:
     return matches[0]
 
 
-def _resolve_keywords(cfg: KwsConfig, model_dir: Path) -> str:
-    """Return a path to a keywords file, creating a temp file if needed.
+def _encode_keyword(line: str, sp) -> str:
+    """Spell one keyword with the tokens of the BPE model *sp* (``None``: upper case only).
 
-    sherpa-onnx's ``KeywordSpotter`` takes a ``keywords_file`` parameter — a
-    path to a plain-text file with one keyword per line.  When the caller
-    supplies keywords as a comma-separated string we write them to a temporary
-    file and return that path.
+    ``:score``, ``#threshold`` and ``@name`` keep their place after the tokens,
+    as sherpa-onnx expects.  A line that has tokens (``▁``) already is unchanged.
     """
+    if "▁" in line:
+        return line
+    words = [w for w in line.split() if w[0] not in ":#@"]
+    options = [w for w in line.split() if w[0] in ":#@"]
+    phrase = " ".join(words).upper()
+    return " ".join([*(sp.encode(phrase, out_type=str) if sp else [phrase]), *options])
+
+
+def _resolve_keywords(cfg: KwsConfig, model_dir: Path) -> str:
+    """Return the path of a keywords file that sherpa-onnx can read.
+
+    sherpa-onnx's ``KeywordSpotter`` takes a ``keywords_file`` with one keyword
+    per line, written with the tokens of the model.  Keywords in plain text,
+    from ``--keywords`` or ``--keywords-file``, are encoded into a temporary
+    file, which the caller deletes; a file with tokens is used as it is.
+    """
+    bpe_model = model_dir / "bpe.model"
     if cfg.keywords_str:
-        words = [w.strip() for w in cfg.keywords_str.split(",") if w.strip()]
-        if not words:
+        lines = [w.strip() for w in cfg.keywords_str.split(",") if w.strip()]
+        if not lines:
             _error("--keywords produced an empty keyword list.")
-
-        bpe_model = model_dir / "bpe.model"
-        sp = None
-        if bpe_model.is_file():
-            import sentencepiece as spm  # noqa: PLC0415
-            sp = spm.SentencePieceProcessor(model_file=str(bpe_model))
-
-        lines = []
-        for w in words:
-            # Separate keyword from potential :score and #threshold suffixes.
-            # sherpa-onnx expects: TOKENS :score #threshold
-            parts = w.split()
-            clean_parts = []
-            suffixes = []
-            for p in parts:
-                if p.startswith(":") or p.startswith("#"):
-                    suffixes.append(p)
-                else:
-                    clean_parts.append(p)
-            
-            clean_w = " ".join(clean_parts).upper()
-            if sp:
-                encoded = " ".join(sp.encode(clean_w, out_type=str))
-            else:
-                encoded = clean_w
-            
-            lines.append(f"{encoded} {' '.join(suffixes)}".strip())
-
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".txt", delete=False, encoding="utf-8"
-        ) as tmp:
-            tmp.write("\n".join(lines) + "\n")
-            return tmp.name
-
-    if cfg.keywords_file:
+    elif cfg.keywords_file:
         p = Path(cfg.keywords_file)
         if not p.is_file():
             _error(f"Keywords file not found: {cfg.keywords_file}")
-        return str(p)
+        try:
+            text = p.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            _error(f"Cannot read keywords file '{cfg.keywords_file}': {exc}")
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            _error(f"Keywords file is empty: {cfg.keywords_file}")
+        if not bpe_model.is_file() or all("▁" in line for line in lines):
+            return cfg.keywords_file
+    else:
+        _error("Provide --keywords or --keywords-file.")
 
-    _error("Provide --keywords or --keywords-file.")
+    sp = None
+    if bpe_model.is_file():
+        sp = _require_sentencepiece().SentencePieceProcessor(model_file=str(bpe_model))
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".txt", delete=False, encoding="utf-8"
+    ) as tmp:
+        tmp.write("".join(_encode_keyword(line, sp) + "\n" for line in lines))
+        return tmp.name
 
 
 def _build_spotter(model_dir: Path, keywords_file_path: str, cfg: KwsConfig):
@@ -198,92 +191,59 @@ def _build_spotter(model_dir: Path, keywords_file_path: str, cfg: KwsConfig):
 
 def run_mic(spotter, cfg: KwsConfig) -> None:
     """Stream microphone audio into *spotter* and print keyword hits."""
-    sd = _require_sounddevice()
     stream = spotter.create_stream()
-    samples_per_chunk = int(cfg.sample_rate * cfg.chunk_size)
+    audio = resample_stream(
+        mic_stream(capture_rate=cfg.capture_rate, chunk_size=cfg.chunk_size),
+        cfg.capture_rate, cfg.sample_rate,
+    )
 
     _info("Listening… (press Ctrl+C to stop)")
     start_time = time.time()
 
-    import numpy as np  # noqa: PLC0415
+    try:
+        for samples in audio:
+            if cfg.show_mic_level:
+                render_mic_level(samples)
 
-    with sd.InputStream(
-        samplerate=cfg.capture_rate,
-        channels=1,
-        dtype="float32",
-        blocksize=int(cfg.capture_rate * cfg.chunk_size),
-    ) as mic:
-        try:
-            while True:
-                audio, _ = mic.read(int(cfg.capture_rate * cfg.chunk_size))
-                samples = audio.flatten()
+            stream.accept_waveform(cfg.sample_rate, samples)
 
-                # Resample if capture_rate ≠ model sample_rate.
-                if cfg.capture_rate != cfg.sample_rate:
-                    ratio = cfg.sample_rate / cfg.capture_rate
-                    new_len = int(len(samples) * ratio)
-                    samples = np.interp(
-                        np.linspace(0, len(samples) - 1, new_len),
-                        np.arange(len(samples)),
-                        samples,
-                    ).astype(np.float32)
+            while spotter.is_ready(stream):
+                spotter.decode_stream(stream)
 
+            # Use the underlying keyword_spotter to access the score attribute
+            # which is lost in the high-level wrapper's get_result().
+            result = spotter.keyword_spotter.get_result(stream)
+            if result.keyword:
+                elapsed = time.time() - start_time
+                h, rem = divmod(int(elapsed), 3600)
+                m, s = divmod(rem, 60)
                 if cfg.show_mic_level:
-                    render_mic_level(samples)
+                    clear_line()
 
-                stream.accept_waveform(cfg.sample_rate, samples)
+                keyword = result.keyword.strip()
+                if cfg.verbose:
+                    token_str = " ".join(result.tokens)
+                    print(
+                        f"[{h:02d}:{m:02d}:{s:02d}] keyword: {keyword}"
+                        f"  (tokens=[{token_str}])"
+                    )
+                else:
+                    print(f"[{h:02d}:{m:02d}:{s:02d}] keyword: {keyword}")
+                # Reset stream so the same keyword can trigger again.
+                spotter.reset_stream(stream)
 
-                while spotter.is_ready(stream):
-                    spotter.decode_stream(stream)
-
-                # Use the underlying keyword_spotter to access the score attribute
-                # which is lost in the high-level wrapper's get_result().
-                result = spotter.keyword_spotter.get_result(stream)
-                if result.keyword:
-                    elapsed = time.time() - start_time
-                    h, rem = divmod(int(elapsed), 3600)
-                    m, s = divmod(rem, 60)
-                    if cfg.show_mic_level:
-                        sys.stdout.write(f"\r{' ' * 54}\r")
-                    
-                    keyword = result.keyword.strip()
-                    if cfg.verbose:
-                        token_str = " ".join(result.tokens)
-                        print(
-                            f"[{h:02d}:{m:02d}:{s:02d}] keyword: {keyword}"
-                            f"  (tokens=[{token_str}])"
-                        )
-                    else:
-                        print(f"[{h:02d}:{m:02d}:{s:02d}] keyword: {keyword}")
-                    # Reset stream so the same keyword can trigger again.
-                    spotter.reset_stream(stream)
-
-        except KeyboardInterrupt:
-            pass
+    except KeyboardInterrupt:
+        pass
 
 
 def run_wav(spotter, cfg: KwsConfig) -> None:
     """Feed a WAV file through *spotter* and print keyword hits."""
-    try:
-        import soundfile as sf  # noqa: PLC0415
-    except ImportError:
-        _error("soundfile is not installed. Run: pip install soundfile")
+    with print_errors():
+        audio = load_audio(cfg.wav, cfg.sample_rate, info=_info)
 
-    import numpy as np  # noqa: PLC0415
-
-    audio, file_sr = sf.read(cfg.wav, dtype="float32", always_2d=False)
-    if audio.ndim == 2:
-        audio = audio[:, 0]  # take first channel
-
-    # Resample to model sample rate if needed.
-    if file_sr != cfg.sample_rate:
-        ratio = cfg.sample_rate / file_sr
-        new_len = int(len(audio) * ratio)
-        audio = np.interp(
-            np.linspace(0, len(audio) - 1, new_len),
-            np.arange(len(audio)),
-            audio,
-        ).astype(np.float32)
+    # The model needs some audio after a keyword before it reports it.
+    duration = len(audio)
+    audio = np.concatenate([audio, np.zeros(int(0.66 * cfg.sample_rate), np.float32)])
 
     stream = spotter.create_stream()
     chunk = int(cfg.sample_rate * cfg.chunk_size)
@@ -293,6 +253,8 @@ def run_wav(spotter, cfg: KwsConfig) -> None:
     while offset < len(audio):
         segment = audio[offset : offset + chunk]
         stream.accept_waveform(cfg.sample_rate, segment)
+        if offset + chunk >= len(audio):
+            stream.input_finished()
 
         while spotter.is_ready(stream):
             spotter.decode_stream(stream)
@@ -300,10 +262,10 @@ def run_wav(spotter, cfg: KwsConfig) -> None:
         # Use the underlying keyword_spotter to access the score attribute.
         result = spotter.keyword_spotter.get_result(stream)
         if result.keyword:
-            timestamp = offset / cfg.sample_rate
+            timestamp = min(offset, duration) / cfg.sample_rate
             h, rem = divmod(int(timestamp), 3600)
             m, s = divmod(rem, 60)
-            
+
             keyword = result.keyword.strip()
             if cfg.verbose:
                 token_str = " ".join(result.tokens)
@@ -346,7 +308,7 @@ def parse_args() -> argparse.Namespace:
     kw_src.add_argument(
         "--keywords-file",
         metavar="PATH",
-        help="Plain-text file with one keyword per line",
+        help="Plain-text file with one keyword per line (or tokens of the model)",
     )
 
     parser.add_argument(
@@ -447,8 +409,7 @@ def _main_impl() -> None:
         else:
             run_wav(spotter, cfg)
     finally:
-        # Clean up temp file if we created one from --keywords string.
-        if cfg.keywords_str:
+        if keywords_file_path != cfg.keywords_file:     # a temporary file
             Path(keywords_file_path).unlink(missing_ok=True)
 
 

@@ -7,9 +7,10 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import soundfile as sf
 
 import sherox.wake as wake_module
-from sherox import SherpaError
+from sherox import AudioError, SherpaError
 from sherox.config import WakeConfig
 
 
@@ -206,55 +207,40 @@ class TestLoadModel:
 
 
 class TestRunWav:
-    def test_empty_wav_is_not_scored(self):
-        fake_sf = MagicMock()
-        fake_sf.read.return_value = (np.array([], dtype=np.float32), 16000)
+    def _scored(self, path, data, rate=16000):
+        """Run *data* through run_wav and return the chunks the model got."""
+        sf.write(path, data, rate)
         model = MagicMock()
-        cfg = WakeConfig(model_paths=["m.onnx"], wav="empty.wav", chunk_size=2.0)
+        model.predict.return_value = {"hey": 0.1}
+        wake_module.run_wav(model, WakeConfig(model_paths=["m.onnx"], wav=str(path), chunk_size=2.0))
+        return [c.args[0] for c in model.predict.call_args_list]
 
-        with patch.object(wake_module, "_require_soundfile", return_value=fake_sf):
-            wake_module.run_wav(model, cfg)
+    def test_short_wav_is_padded_and_scored(self, tmp_path):
+        chunks = self._scored(tmp_path / "a.wav", np.ones(100, np.float32))
+        assert [(c.dtype, len(c)) for c in chunks] == [(np.int16, 32000)]
 
+    def test_all_channels_are_heard_at_any_rate(self, tmp_path, capsys):
+        """Only the first channel was used, with linear interpolation."""
+        voice = np.sin(np.arange(44100) * 0.05)
+        [chunk] = self._scored(
+            tmp_path / "a.wav", np.column_stack([np.zeros_like(voice), voice]), 44100)
+        assert np.abs(chunk[:16000]).max() > 0.4 * 32767
+        assert not chunk[16100:].any()
+        assert "2 channels" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("content, message", [
+        (b"not audio", "Cannot read audio file"), (None, "Audio file is empty")])
+    def test_unusable_file_is_an_error(self, tmp_path, capsys, content, message):
+        path = tmp_path / "a.wav"
+        if content is None:
+            sf.write(path, np.zeros(0, np.float32), 16000)
+        else:
+            path.write_bytes(content)
+        model = MagicMock()
+        with pytest.raises(AudioError, match=message):
+            wake_module.run_wav(model, WakeConfig(model_paths=["m.onnx"], wav=str(path)))
         model.predict.assert_not_called()
-
-    def test_short_wav_is_padded_and_scored(self):
-        fake_sf = MagicMock()
-        fake_sf.read.return_value = (np.ones(100, dtype=np.float32), 16000)
-        model = MagicMock()
-        model.predict.return_value = {"hey": 0.1}
-        cfg = WakeConfig(model_paths=["m.onnx"], wav="short.wav", chunk_size=2.0)
-
-        with patch.object(wake_module, "_require_soundfile", return_value=fake_sf):
-            wake_module.run_wav(model, cfg)
-
-        model.predict.assert_called_once()
-        scored = model.predict.call_args.args[0]
-        assert scored.dtype == np.int16
-        assert len(scored) == 32000
-
-    def test_short_resampled_wav_is_padded_and_scored(self):
-        fake_sf = MagicMock()
-        fake_sf.read.return_value = (np.ones(1, dtype=np.float32), 48000)
-        model = MagicMock()
-        model.predict.return_value = {"hey": 0.1}
-        cfg = WakeConfig(model_paths=["m.onnx"], wav="short.wav", chunk_size=2.0)
-
-        with patch.object(wake_module, "_require_soundfile", return_value=fake_sf):
-            wake_module.run_wav(model, cfg)
-
-        model.predict.assert_called_once()
-        scored = model.predict.call_args.args[0]
-        assert len(scored) == 32000
-
-    def test_invalid_wav_sample_rate_raises(self):
-        fake_sf = MagicMock()
-        fake_sf.read.return_value = (np.ones(100, dtype=np.float32), 0)
-        model = MagicMock()
-        cfg = WakeConfig(model_paths=["m.onnx"], wav="bad.wav", chunk_size=2.0)
-
-        with patch.object(wake_module, "_require_soundfile", return_value=fake_sf):
-            with pytest.raises(SherpaError):
-                wake_module.run_wav(model, cfg)
+        assert capsys.readouterr().err.count(message) == 1
 
 
 # ---------------------------------------------------------------------------

@@ -15,8 +15,9 @@ API endpoints:
 ASR recognizers are built lazily per language on first request and cached for
 the lifetime of the process (mirrors sherox.tts_server's _TtsCache pattern), so
 repeat calls skip the model-load cost that a fresh CLI/subprocess invocation
-would otherwise pay every time. Each language gets sherox.asr's default offline
-model (resolve_language_model), auto-downloaded on first use.
+would otherwise pay every time. Each language gets sherox.asr's default model
+(resolve_language_model, the offline one where there are both), auto-downloaded
+on first use; languages with the same model share its recognizer.
 
 For real-time microphone streaming use sherox.server instead — that sibling
 server exposes a WebSocket endpoint and a browser demo page on top of a single
@@ -26,14 +27,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import io
 import logging
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Callable
 
 import numpy as np
-import soundfile
 
 try:
     from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -46,10 +45,12 @@ except ImportError as _e:  # pragma: no cover
         "Run: pip install 'sherox[server]'"
     ) from _e
 
+from . import AudioError, ConfigError
 from .asr import _normalize_language, ensure_model, resolve_language_model
-from .asr_engine import build_offline_recognizer, warmup_offline_recognizer
+from .asr_engine import build_offline_recognizer, build_recognizer, warmup_offline_recognizer
+from .audio import load_audio
 from .config import Config
-from .streaming import _run_asr
+from .streaming import _run_asr, _run_asr_online
 from .utils import run_cli as _run_cli
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ logger = logging.getLogger(__name__)
 # ── App state ─────────────────────────────────────────────────────────────────
 
 class _AsrCache:
-    """Per-language ASR recognizer cache, built lazily on first request.
+    """ASR recognizer cache, one per model, built lazily on first request.
 
     A single lock serializes *builds* (first use of a language) so concurrent
     requests for a not-yet-loaded language don't race into downloading/
@@ -70,31 +71,52 @@ class _AsrCache:
         self.project_dir = project_dir
         self.num_threads = num_threads
         self.sample_rate = sample_rate
-        self._models: dict[str, Any] = {}
+        self._models: dict[str, Callable[[np.ndarray], str]] = {}     # by model directory
+        self._languages: dict[str, str] = {}                          # language → model directory
         self._lock = threading.Lock()
 
-    def get(self, lang: str):
+    def get(self, lang: str) -> Callable[[np.ndarray], str]:
+        """Return the function that transcribes samples in *lang*.
+
+        Raises ConfigError for a language without a default model.
+        """
         lang = _normalize_language(lang)
-        if lang not in self._models:
+        if lang not in self._languages:
             with self._lock:
-                if lang not in self._models:
-                    model_type, model_dir_name, offline = resolve_language_model(
-                        lang, offline=True,
+                model_type, model_dir_name, offline = resolve_language_model(lang, offline=True)
+                if model_dir_name not in self._models:
+                    self._models[model_dir_name] = self._build(
+                        lang, model_type, model_dir_name, offline
                     )
-                    model_dir = self.project_dir / "models" / model_dir_name
-                    ensure_model(str(model_dir), model_type)
-                    cfg = Config(
-                        model_dir=str(model_dir), sample_rate=self.sample_rate,
-                        num_threads=self.num_threads, model_type=model_type,
-                        offline=offline, language=lang,
-                    )
-                    recognizer = build_offline_recognizer(cfg)
-                    warmup_offline_recognizer(recognizer, cfg.sample_rate)
-                    self._models[lang] = recognizer
-        return self._models[lang]
+                self._languages[lang] = model_dir_name
+        return self._models[self._languages[lang]]
+
+    def _build(
+        self, lang: str, model_type: str, model_dir_name: str, offline: bool
+    ) -> Callable[[np.ndarray], str]:
+        model_dir = self.project_dir / "models" / model_dir_name
+        ensure_model(str(model_dir), model_type)
+        cfg = Config(
+            model_dir=str(model_dir), sample_rate=self.sample_rate,
+            num_threads=self.num_threads, model_type=model_type,
+            offline=offline, language=lang,
+        )
+        if offline:
+            recognizer = build_offline_recognizer(cfg)
+            warmup_offline_recognizer(recognizer, cfg.sample_rate)
+            return lambda samples: _run_asr(recognizer, samples, cfg.sample_rate)
+
+        recognizer = build_recognizer(cfg)
+        lock = threading.Lock()
+
+        def transcribe_online(samples: np.ndarray) -> str:
+            with lock:
+                return _run_asr_online(recognizer, samples, cfg.sample_rate)
+
+        return transcribe_online
 
     def loaded_languages(self) -> list[str]:
-        return sorted(self._models.keys())
+        return sorted(self._languages)
 
 
 # ── App factory ───────────────────────────────────────────────────────────────
@@ -127,48 +149,27 @@ async def health(request: Request):
 
 @router.post("/transcribe")
 async def transcribe(request: Request, file: UploadFile = File(...), lang: str = Form("en")):
-    """Transcribe an uploaded audio file (WAV, FLAC, OGG…).
+    """Transcribe an uploaded audio file (WAV, FLAC, OGG, MP3…).
 
-    Form fields: `file` (audio) and `lang` (optional, default "en").
-    The audio must be at the server's configured sample rate (default 16 kHz);
-    stereo files are automatically downmixed to mono.
-    Returns ``{"text": "<transcription>", "lang": "<language>"}`` on success.
+    Form fields: `file` (audio, any sample rate; channels are mixed to mono)
+    and `lang` (optional, default "en").
+    Returns ``{"text": "<transcription>", "lang": "<language>"}`` on success, and
+    status 422 for an unsupported language or a file that is empty or not audio.
     """
     cache: _AsrCache = request.app.state.asr_cache
     raw = await file.read()
 
-    try:
-        samples = _decode_audio(raw, cache.sample_rate)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
     loop = asyncio.get_event_loop()
     try:
-        recognizer = await loop.run_in_executor(None, cache.get, lang)
-        text = await loop.run_in_executor(
-            None, _run_asr, recognizer, samples, cache.sample_rate,
-        )
-    except HTTPException:
-        raise
+        samples = await loop.run_in_executor(None, load_audio, raw, cache.sample_rate)
+        transcribe_samples = await loop.run_in_executor(None, cache.get, lang)
+        text = await loop.run_in_executor(None, transcribe_samples, samples)
+    except (AudioError, ConfigError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return {"text": text, "lang": _normalize_language(lang)}
-
-
-# ── Inference helpers ─────────────────────────────────────────────────────────
-
-def _decode_audio(raw: bytes, sample_rate: int) -> np.ndarray:
-    """Decode uploaded audio bytes to mono float32 at the server's sample rate."""
-    samples, sr = soundfile.read(io.BytesIO(raw), dtype="float32", always_2d=False)
-    if samples.ndim == 2:
-        samples = samples.mean(axis=1)  # stereo → mono
-    if sr != sample_rate:
-        raise ValueError(
-            f"Audio must be {sample_rate} Hz, got {sr} Hz. "
-            "Resample before uploading (e.g. ffmpeg -i input.wav -ar 16000 out.wav)."
-        )
-    return samples
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -185,7 +186,7 @@ def parse_server_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8200,
                         help="Port to listen on")
     parser.add_argument("--sample-rate", type=int, default=16000, metavar="HZ",
-                        help="Expected audio sample rate for incoming audio")
+                        help="Sample rate that uploaded audio is resampled to")
     parser.add_argument("--log-level", default="info",
                         choices=["debug", "info", "warning", "error"],
                         help="Uvicorn log level")

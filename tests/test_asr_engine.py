@@ -2,9 +2,11 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 import sherox.asr_engine as asr_engine
+from sherox import ConfigError
 from sherox.config import Config
 
 
@@ -119,7 +121,7 @@ class TestBuildVad:
     def test_vad_config_receives_correct_sample_rate(self, tmp_path):
         vad_path = tmp_path / "vad.onnx"
         vad_path.touch()
-        cfg = Config(vad_model=str(vad_path), vad_type="silero", sample_rate=48000,
+        cfg = Config(vad_model=str(vad_path), vad_type="silero", sample_rate=16000,
                      num_threads=4, vad_threshold=0.6)
 
         captured = {}
@@ -134,7 +136,12 @@ class TestBuildVad:
              patch("sherox.asr_engine.sherpa_onnx.VoiceActivityDetector"):
             asr_engine.build_vad(cfg)
 
-        assert captured["sample_rate"] == 48000
+        assert captured["sample_rate"] == 16000
+
+    def test_other_sample_rate_is_an_error(self):
+        """The VAD itself ends the process: "Expected sample rate 16000. Given: 48000"."""
+        with pytest.raises(ConfigError, match="needs a sample rate of 16000 Hz, got 48000"):
+            asr_engine.build_vad(Config(vad_model="vad.onnx", sample_rate=48000))
 
 
 # ---------------------------------------------------------------------------
@@ -499,3 +506,33 @@ class TestBuildDiarization:
         with patch.object(asr_engine, "sherpa_onnx", mock_sherpa), \
              pytest.raises(RuntimeError, match="invalid"):
             asr_engine.build_diarization(cfg)
+
+
+# ---------------------------------------------------------------------------
+# transcribe_buffer
+# ---------------------------------------------------------------------------
+
+class TestTranscribeBuffer:
+    @pytest.mark.parametrize("seconds, texts", [(5, [" part 1"]), (70, [" part 1", "", " part 3"])])
+    def test_whisper_gets_long_audio_in_pieces(self, seconds, texts):
+        """Whisper ignores what comes after 30 s, so the rest of the text was lost."""
+        pieces = []
+
+        def decode(stream):
+            piece = stream.accept_waveform.call_args.args[1]
+            pieces.append(len(piece) / 16000)
+            stream.result = MagicMock(
+                text=texts[len(pieces) - 1], tokens=["x"], timestamps=[0.5], durations=[0.1])
+
+        recognizer = MagicMock()
+        recognizer.create_stream.side_effect = MagicMock
+        recognizer.decode_stream.side_effect = decode
+        with patch.object(asr_engine, "build_offline_recognizer", return_value=recognizer):
+            out = asr_engine.transcribe_buffer(
+                Config(offline=True), np.ones(seconds * 16000, np.float32), 16000)
+        assert sum(pieces) == seconds and max(pieces) < 30
+        assert out.text == (" part 1" if len(texts) == 1 else "part 1 part 3")
+        assert out.tokens == ["x"] * len(texts)
+        starts = [sum(pieces[:i]) for i in range(len(pieces))]
+        assert out.timestamps == pytest.approx([start + 0.5 for start in starts])
+        assert out.durations == [0.1] * len(texts)

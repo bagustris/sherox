@@ -92,15 +92,15 @@ async function checkHealth() {
 checkHealth();
 
 // ── Live mic ──────────────────────────────────────────────────────────────────
-let ws = null, audioCtx = null, processor = null, source = null;
-const CHUNK_SAMPLES = 1600;   // 100 ms at 16 kHz
-let sampleBuffer = new Float32Array(0);
+let ws = null, micStream = null, audioCtx = null, processor = null, source = null;
+const CHUNK_SAMPLES = 2048;   // 128 ms at 16 kHz; createScriptProcessor needs a power of two
 
 $('btn-start').addEventListener('click', async () => {
+  $('btn-start').disabled = true;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     audioCtx = new AudioContext({ sampleRate: 16000 });
-    source = audioCtx.createMediaStreamSource(stream);
+    source = audioCtx.createMediaStreamSource(micStream);
 
     // ScriptProcessor is deprecated but has universal support.
     // Use AudioWorklet for production deployments.
@@ -127,6 +127,7 @@ $('btn-start').addEventListener('click', async () => {
     ws = new WebSocket(WS_URL);
     ws.onopen = () => {
       $('mic-out').innerHTML = '';
+      _partialSpan = null;
       appendPartial('');
     };
     ws.onmessage = (e) => {
@@ -137,25 +138,37 @@ $('btn-start').addEventListener('click', async () => {
         updatePartial(msg.text);
       }
     };
-    ws.onclose = () => { $('bar').style.width = '0%'; };
+    // Also after Stop: the server closes when it has sent the last words.
+    ws.onclose = () => {
+      stopAudio();
+      ws = null;
+      $('btn-start').disabled = false;
+      $('btn-stop').disabled = true;
+    };
     ws.onerror = () => appendSegment('[WebSocket error]');
 
-    $('btn-start').disabled = true;
     $('btn-stop').disabled = false;
   } catch (err) {
+    stopAudio();
+    $('btn-start').disabled = false;
     alert('Microphone error: ' + err.message);
   }
 });
 
 $('btn-stop').addEventListener('click', () => {
-  if (ws) { ws.close(); ws = null; }
+  stopAudio();
+  $('btn-stop').disabled = true;
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'stop' }));
+  else ws.close();
+});
+
+function stopAudio() {
   if (processor) { processor.disconnect(); processor = null; }
   if (source) { source.disconnect(); source = null; }
   if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
   $('bar').style.width = '0%';
-  $('btn-start').disabled = false;
-  $('btn-stop').disabled = true;
-});
+}
 
 // partial span kept at bottom of transcript
 let _partialSpan = null;

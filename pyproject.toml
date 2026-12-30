@@ -56,7 +56,8 @@ server = [
     "aiofiles>=24.0.0",
 ]
 tts-ja = [
-    "piper-plus",
+    # 2.0 renamed its module and needs one of its own extras for ONNX Runtime
+    "piper-plus<2",
 ]
 align = [
     "onnxruntime>=1.17",
@@ -82,6 +83,9 @@ predict-audio = [
 denoise = [
     "noisereduce>=3.0",
 ]
+kws = [
+    "sentencepiece>=0.2.0",
+]
 wake = [
     "livekit-wakeword>=0.2.0",
 ]
@@ -95,7 +99,7 @@ where = ["."]
 include = ["sherox*"]
 
 [tool.setuptools.package-data]
-sherox = ["assets/*.wav"]
+sherox = ["assets/*.wav", "static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

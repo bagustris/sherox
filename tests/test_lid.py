@@ -1,3 +1,4 @@
+import json
 import tarfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -7,7 +8,7 @@ import pytest
 import soundfile as sf
 
 import sherox.lid as lid_module
-from sherox import ConfigError, SherpaError
+from sherox import AudioError, ConfigError, SherpaError
 from sherox.config import LidConfig
 
 
@@ -48,7 +49,7 @@ class TestParseArgs:
     def test_wav_mode(self):
         with patch("sys.argv", ["sherox.lid", "--wav", "a.wav"]):
             args = lid_module.parse_args()
-        assert args.wav == "a.wav"
+        assert args.wav == ["a.wav"]
         assert args.mic is False
 
     def test_mutually_exclusive(self):
@@ -128,7 +129,7 @@ class TestResolveModel:
     def test_downloads_and_extracts(self, tmp_path):
         cfg = LidConfig(size="tiny")
 
-        def fake_download(url, dest):
+        def fake_download(url, dest, to_stderr=False):
             dest.parent.mkdir(parents=True, exist_ok=True)
             _make_tar_with_models(dest, "tiny")
 
@@ -220,6 +221,11 @@ class TestIdentify:
         lang = lid_module._identify(slid, np.zeros(8000, dtype=np.float32), 16000)
         assert lang == "unknown"
 
+    def test_too_short_audio_is_unknown(self):
+        slid = MagicMock()
+        assert lid_module._identify(slid, np.zeros(1, dtype=np.float32), 16000) == "unknown"
+        slid.compute.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # language_name / _format_language / _render
@@ -280,6 +286,18 @@ class TestRunWav:
         assert "en" in out
         assert "English" in out
 
+    def test_several_files(self, tmp_path, capsys):
+        paths = [str(tmp_path / name) for name in ("a.wav", "b.wav")]
+        for path in paths:
+            _write_wav(Path(path))
+        slid = MagicMock()
+        slid.compute.side_effect = ["en", "ja"]
+        with patch.object(lid_module, "_build_slid", return_value=slid) as build:
+            lid_module.run_wav(LidConfig(wavs=paths))
+        build.assert_called_once()
+        out = capsys.readouterr().out
+        assert out.index("English") < out.index("b.wav") < out.index("Japanese")
+
     def test_prints_unknown_on_empty(self, tmp_path, capsys):
         wav = tmp_path / "test.wav"
         _write_wav(wav)
@@ -333,7 +351,23 @@ class TestRunMic:
              patch("sherox.lid.mic_stream", return_value=interrupt_gen()):
             lid_module.run_mic(cfg)  # must not propagate
 
-    def test_mic_level_bar_shown(self, tmp_path, capsys):
+    def test_capture_rate_is_resampled_for_vad_and_model(self):
+        cfg = LidConfig(vad_model="vad.onnx", capture_rate=48000)
+        segment = MagicMock(samples=[0.0] * 8000)
+        vad = MagicMock(front=segment)
+        vad.empty.side_effect = [False, True, True, True]
+        slid = MagicMock()
+        slid.compute.return_value = "en"
+        with patch.object(lid_module, "_build_slid", return_value=slid), \
+             patch("sherox.lid.build_vad", return_value=vad) as build_vad, \
+             patch("sherox.lid.mic_stream", return_value=iter([np.zeros(48000, dtype=np.float32)])):
+            lid_module.run_mic(cfg)
+        assert build_vad.call_args.args[0].sample_rate == 16000
+        assert sum(len(c.args[0]) for c in vad.accept_waveform.call_args_list) == 16000
+        stream = slid.create_stream.return_value
+        assert stream.accept_waveform.call_args.kwargs["sample_rate"] == 16000
+
+    def test_mic_level_bar_shown(self, tmp_path, capsys, tty):
         vad_path = tmp_path / "silero_vad.onnx"
         vad_path.touch()
         cfg = LidConfig(vad_model=str(vad_path), capture_rate=16000, show_mic_level=True)
@@ -381,6 +415,56 @@ class TestMain:
             lid_module.main()
         mock_run.assert_called_once()
 
+    def _json(self, tmp_path, monkeypatch, *names, languages=("ja", "")):
+        """Run --json on files in *tmp_path*; return the names given to --wav."""
+        monkeypatch.setattr(lid_module, "_json_mode", False)      # main() changes it
+        monkeypatch.setattr("sys.argv", [
+            "sherox.lid", "--json", "--wav", *(str(tmp_path / name) for name in names),
+        ])
+
+        def fake_download(url, dest, to_stderr=False):
+            assert to_stderr
+            _make_tar_with_models(dest, "tiny")
+
+        slid = MagicMock()
+        slid.compute.side_effect = languages
+        with patch.object(lid_module, "_download_file", side_effect=fake_download) as download, \
+                patch.object(lid_module, "__file__", str(tmp_path / "sherox" / "lid.py")), \
+                patch.object(lid_module, "_build_slid", return_value=slid):
+            try:
+                lid_module.main()
+            finally:
+                self.downloaded = download.called
+
+    def test_json_lines_only_on_stdout(self, tmp_path, monkeypatch, capsys):
+        _write_wav(tmp_path / "日本.wav")
+        sf.write(tmp_path / "b.wav", np.zeros((8000, 2)), 16000)
+        self._json(tmp_path, monkeypatch, "日本.wav", "b.wav")
+        out, err = capsys.readouterr()
+        assert [json.loads(line) for line in out.splitlines()] == [
+            {"file": str(tmp_path / "日本.wav"), "language": "ja", "name": "Japanese"},
+            {"file": str(tmp_path / "b.wav"), "language": "unknown", "name": "unknown"},
+        ]
+        assert "日本.wav" in out
+        assert "Downloading" in err and "2 channels" in err
+
+    def test_all_files_are_checked_first(self, tmp_path, monkeypatch, capsys):
+        _write_wav(tmp_path / "a.wav")
+        with pytest.raises(SystemExit) as e:
+            self._json(tmp_path, monkeypatch, "a.wav", "missing.wav")
+        assert e.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == "" and "not found" in err
+        assert not self.downloaded
+
+    def test_json_needs_files(self, monkeypatch, capsys):
+        monkeypatch.setattr(lid_module, "_json_mode", False)
+        monkeypatch.setattr("sys.argv", ["sherox.lid", "--mic", "--json"])
+        with pytest.raises(SystemExit) as e:
+            lid_module.main()
+        assert e.value.code == 1
+        assert "--json needs --wav" in capsys.readouterr().err
+
     def test_main_requires_both_encoder_and_decoder(self, tmp_path):
         enc = tmp_path / "enc.onnx"
         enc.touch()
@@ -389,3 +473,21 @@ class TestMain:
         ]):
             with pytest.raises(SystemExit):
                 lid_module.main()
+
+
+class TestLoadWavFlat:
+    def test_any_rate_and_all_channels(self, tmp_path, capsys):
+        """Only the first channel was used, so a voice on the second one was not heard."""
+        wav = tmp_path / "a.wav"
+        voice = np.sin(np.arange(44100) * 0.05).astype(np.float32)
+        sf.write(wav, np.column_stack([np.zeros_like(voice), voice]), 44100)
+        samples, rate = lid_module._load_wav_flat(str(wav))
+        assert (rate, len(samples)) == (16000, 16000)
+        assert np.abs(samples).max() > 0.4
+        assert "2 channels" in capsys.readouterr().out
+
+    def test_unreadable_file_is_reported(self, tmp_path, capsys):
+        (tmp_path / "a.wav").write_text("not audio")
+        with pytest.raises(AudioError):
+            lid_module._load_wav_flat(str(tmp_path / "a.wav"))
+        assert "Cannot read audio file" in capsys.readouterr().err

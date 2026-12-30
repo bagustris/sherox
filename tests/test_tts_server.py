@@ -1,4 +1,5 @@
 """Tests for sherox.tts_server — FastAPI HTTP TTS API."""
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +13,7 @@ pytest.importorskip("httpx", reason="httpx not installed (pip install httpx)")
 from fastapi.testclient import TestClient  # noqa: E402
 
 import sherox.tts_server as tts_srv  # noqa: E402
+from sherox import AudioError  # noqa: E402
 
 
 # ── Shared fixtures ───────────────────────────────────────────────────────────
@@ -72,6 +74,31 @@ class TestSynthesize:
         resp = c.post("/synthesize", json={"text": "", "lang": "eng"})
         assert resp.status_code == 422
 
+    @pytest.mark.parametrize("body", [
+        b"text=hello", b"", b'["hello"]', b'"hello"',
+        *(json.dumps({"text": "hello", **bad}).encode() for bad in (
+            {"text": None}, {"text": 5}, {"lang": 5}, {"lang": None}, {"lang": "klingon"},
+            {"lang": "deu"},
+            {"speed": "abc"}, {"speed": None}, {"speed": 0}, {"speed": -1},
+            {"speed": float("nan")}, {"speed": float("inf")},
+            {"speaker_id": -1}, {"speaker_id": "x"}, {"speaker_id": 1.5},
+        )),
+    ])
+    def test_bad_input_is_422(self, client, body):
+        c, mock_build, _ = client
+        resp = c.post("/synthesize", content=body, headers={"content-type": "application/json"})
+        assert resp.status_code == 422
+        assert resp.json()["detail"]
+        mock_build.assert_not_called()
+
+    def test_json_without_its_content_type(self, client):
+        """As sent by `curl -d`."""
+        c, _, mock_synth = client
+        resp = c.post("/synthesize", content=b'{"text": "hi", "speed": 2, "speaker_id": 1}')
+        assert resp.status_code == 200
+        _, text, cfg = mock_synth.call_args.args
+        assert (text, cfg.language, cfg.speed, cfg.speaker_id) == ("hi", "eng", 2.0, 1)
+
     def test_defaults_lang_to_eng(self, client):
         c, mock_build, _ = client
         c.post("/synthesize", json={"text": "hello"})
@@ -83,12 +110,18 @@ class TestSynthesize:
         resp = c.post("/synthesize", json={"text": "hello", "lang": "eng"})
         assert resp.status_code == 500
 
+    def test_text_that_the_voice_cannot_speak_is_422(self, client):
+        c, _, mock_synth = client
+        mock_synth.side_effect = AudioError("No audio was made")
+        resp = c.post("/synthesize", json={"text": "sherox", "lang": "eng"})
+        assert (resp.status_code, resp.json()["detail"]) == (422, "No audio was made")
+
     def test_builds_each_language_at_most_once(self, client):
         c, mock_build, _ = client
         c.post("/synthesize", json={"text": "hello", "lang": "eng"})
         c.post("/synthesize", json={"text": "world", "lang": "eng"})
-        c.post("/synthesize", json={"text": "hallo", "lang": "deu"})
-        assert mock_build.call_count == 2  # once for "eng", once for "deu"
+        c.post("/synthesize", json={"text": "안녕", "lang": "kor"})
+        assert mock_build.call_count == 2  # once for "eng", once for "kor"
 
     def test_language_aliases_share_cache(self, client):
         """'en' and 'eng' both resolve to the Piper 'eng' model and should

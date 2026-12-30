@@ -8,14 +8,17 @@ Usage:
     sherox.server --host 0.0.0.0 --port 8000
 
     # Custom host/port with Whisper:
-    sherox.server --offline --model-type whisper --language en --host 0.0.0.0 --port 8000
+    sherox.server --offline --model-type whisper --model-dir models/sherpa-onnx-whisper-turbo \\
+                  --host 0.0.0.0 --port 8000
 
 API endpoints:
     GET  /health       → {"status":"ok","model":"...","mode":"offline|online"}
-    POST /transcribe   → multipart WAV upload → {"text":"..."}
+    POST /transcribe   → multipart audio upload → {"text":"..."}
     WS   /ws           → binary int16 PCM chunks in, JSON text frames out
                          {"type":"segment","text":"..."}  (finalized utterance)
                          {"type":"partial","text":"..."}  (live hypothesis, online only)
+                         send {"type":"stop"} to get the text of the last words;
+                         {"type":"done"} follows and the connection closes
     GET  /static/      → browser demo page (mic streaming + file upload)
 """
 from __future__ import annotations
@@ -27,9 +30,8 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator, Iterator
 
 import numpy as np
 
@@ -46,19 +48,22 @@ except ImportError as _e:  # pragma: no cover
         "Run: pip install 'sherox[server]'"
     ) from _e
 
-from .asr import _HAAS_JA_TARGET
-from .asr import _OFFLINE_ONLY_NAME_PATTERNS as _ASR_OFFLINE_ONLY_NAME_PATTERNS
-from .asr import _OFFLINE_ONLY_TYPES as _ASR_OFFLINE_ONLY_TYPES
+from . import AudioError
+from .asr import _engine_model_type, _select_model, _uses_offline
 from .asr import _validate_model as _asr_validate_model
 from .asr import _validate_vad as _asr_validate_vad
 from .asr_engine import (
+    WHISPER_MAX_S,
     build_offline_recognizer,
     build_recognizer,
     build_vad,
+    check_vad_rate,
     warmup_offline_recognizer,
 )
+from .audio import load_audio
 from .config import Config
-from .streaming import _run_asr
+from .streaming import _flush_tail, _run_asr, _run_asr_online
+from .utils import print_errors
 from .utils import run_cli as _run_cli
 
 logger = logging.getLogger(__name__)
@@ -106,6 +111,7 @@ async def lifespan(app: FastAPI):
     loop = asyncio.get_event_loop()
 
     await loop.run_in_executor(None, _startup_validate_model, cfg.model_dir, cfg.model_type)
+    cfg.model_type = _engine_model_type(cfg.model_type)
 
     if cfg.offline:
         cfg.vad_model = await loop.run_in_executor(
@@ -175,18 +181,18 @@ async def health(request: Request):
 
 @router.post("/transcribe")
 async def transcribe(request: Request, file: UploadFile = File(...)):
-    """Transcribe an uploaded audio file (WAV, FLAC, OGG…).
+    """Transcribe an uploaded audio file (WAV, FLAC, OGG, MP3…).
 
-    The audio must be at the server's configured sample rate (default 16 kHz).
-    Stereo files are automatically downmixed to mono.
-    Returns ``{"text": "<transcription>"}`` on success.
+    Any sample rate and channel count; the channels are mixed to mono.
+    Returns ``{"text": "<transcription>"}`` on success, and status 422 with
+    ``{"error": "..."}`` for a file that is empty or not audio.
     """
     asr: _AppState = request.app.state.asr
     raw = await file.read()
     loop = asyncio.get_event_loop()
     try:
         text = await loop.run_in_executor(None, lambda: _transcribe_bytes(raw, asr))
-    except ValueError as exc:
+    except AudioError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     return {"text": text}
 
@@ -198,11 +204,14 @@ async def websocket_endpoint(ws: WebSocket):
     **Audio input (client → server):** binary frames of raw int16 PCM,
     mono, at the server's configured sample rate (default 16 kHz).
     Recommended chunk size: 160–2560 samples (10–160 ms).
+    The text frame ``{"type": "stop"}`` ends the audio.
 
     **Text output (server → client):** JSON text frames:
 
     - ``{"type": "segment", "text": "..."}``  — finalized utterance
     - ``{"type": "partial", "text": "..."}``  — live hypothesis (online mode only)
+    - ``{"type": "done"}``  — answer to ``stop`` after the last segment; the
+      server then closes the connection
     """
     await ws.accept()
     asr: _AppState = ws.app.state.asr
@@ -223,33 +232,69 @@ def _int16_to_float32(data: bytes) -> np.ndarray:
 
 def _transcribe_bytes(raw: bytes, asr: _AppState) -> str:
     """Decode uploaded audio bytes and run ASR. Runs in a thread-pool executor."""
-    import soundfile as sf  # noqa: PLC0415
-    samples, sr = sf.read(BytesIO(raw), dtype="float32", always_2d=False)
-    if samples.ndim == 2:
-        samples = samples.mean(axis=1)  # stereo → mono
-    if sr != asr.cfg.sample_rate:
-        raise ValueError(
-            f"Audio must be {asr.cfg.sample_rate} Hz, got {sr} Hz. "
-            "Resample before uploading (e.g. ffmpeg -i input.wav -ar 16000 out.wav)."
-        )
-    if asr.mode == "offline":
-        return _run_asr(asr.recognizer, samples, sr)
-    return _online_transcribe_sync(samples, sr, asr)
+    sample_rate = asr.cfg.sample_rate
+    samples = load_audio(raw, sample_rate)
+    if asr.mode == "online":
+        with asr.online_thread_lock:
+            return _run_asr_online(asr.recognizer, samples, sample_rate)
+    if len(samples) <= WHISPER_MAX_S * sample_rate:
+        return _run_asr(asr.recognizer, samples, sample_rate)
+    vad = build_vad(asr.cfg)
+    texts = []
+    chunk = int(asr.cfg.chunk_size * sample_rate)
+    for start in range(0, len(samples), chunk):
+        vad.accept_waveform(samples[start : start + chunk])
+        texts += [_run_asr(asr.recognizer, s, sample_rate) for s in _pop_segments(vad)]
+    vad.flush()
+    texts += [_run_asr(asr.recognizer, s, sample_rate) for s in _pop_segments(vad)]
+    return " ".join(text for text in texts if text)
 
 
-def _online_transcribe_sync(samples: np.ndarray, sr: int, asr: _AppState) -> str:
-    """Thread-safe single-pass transcription with the online recognizer."""
-    with asr.online_thread_lock:
-        stream = asr.recognizer.create_stream()
-        stream.accept_waveform(sr, samples)
-        tail = np.zeros(int(sr * 0.5), dtype=np.float32)  # half-second silence to force endpoint
-        stream.accept_waveform(sr, tail)
-        while asr.recognizer.is_ready(stream):
-            asr.recognizer.decode_stream(stream)
-        return asr.recognizer.get_result(stream).strip()
+def _pop_segments(vad: Any) -> Iterator[np.ndarray]:
+    """Take the finished speech segments out of *vad*."""
+    while not vad.empty():
+        samples = np.array(vad.front.samples, dtype=np.float32)
+        vad.pop()
+        yield samples
 
 
 # ── WebSocket handlers ────────────────────────────────────────────────────────
+
+async def _receive_audio(ws: WebSocket) -> AsyncIterator[np.ndarray]:
+    """Yield the client's audio until its stop message; WebSocketDisconnect if it leaves."""
+    while True:
+        message = await ws.receive()
+        if message["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(message.get("code", 1000))
+        if message.get("bytes") is not None:
+            yield _int16_to_float32(message["bytes"])
+        elif _is_stop(message.get("text")):
+            return
+
+
+def _is_stop(text: str | None) -> bool:
+    try:
+        message = json.loads(text or "")
+    except ValueError:
+        return False
+    return isinstance(message, dict) and message.get("type") == "stop"
+
+
+async def _send(ws: WebSocket, **message: str) -> None:
+    try:
+        await ws.send_text(json.dumps(message))
+    except Exception:
+        pass  # client already disconnected; the next receive() says so
+
+
+async def _finish(ws: WebSocket) -> None:
+    """Tell the client that all text was sent, and close."""
+    await _send(ws, type="done")
+    try:
+        await ws.close()
+    except Exception:
+        pass  # client already disconnected
+
 
 async def _handle_ws_offline(ws: WebSocket, asr: _AppState) -> None:
     """Per-connection handler for offline (VAD-segmented) mode.
@@ -261,34 +306,23 @@ async def _handle_ws_offline(ws: WebSocket, asr: _AppState) -> None:
     loop = asyncio.get_event_loop()
     vad = await loop.run_in_executor(None, build_vad, asr.cfg)
 
-    async def _decode_and_send(samples: np.ndarray) -> None:
-        text = await loop.run_in_executor(
-            None, _run_asr, asr.recognizer, samples, asr.cfg.sample_rate
-        )
-        if text:
-            try:
-                await ws.send_text(json.dumps({"type": "segment", "text": text}))
-            except Exception:
-                pass  # client already disconnected
-
     async def _drain_vad() -> None:
-        while not vad.empty():
-            segment = vad.front
-            samples = np.array(segment.samples, dtype=np.float32)
-            vad.pop()
-            await _decode_and_send(samples)
+        for samples in _pop_segments(vad):
+            text = await loop.run_in_executor(
+                None, _run_asr, asr.recognizer, samples, asr.cfg.sample_rate
+            )
+            if text:
+                await _send(ws, type="segment", text=text)
 
     try:
-        while True:
-            data = await ws.receive_bytes()
-            chunk = _int16_to_float32(data)
+        async for chunk in _receive_audio(ws):
             vad.accept_waveform(chunk)
             await _drain_vad()
     except WebSocketDisconnect:
-        pass
-    finally:
-        vad.flush()
-        await _drain_vad()
+        return
+    vad.flush()
+    await _drain_vad()
+    await _finish(ws)
 
 
 async def _handle_ws_online(ws: WebSocket, asr: _AppState) -> None:
@@ -304,10 +338,7 @@ async def _handle_ws_online(ws: WebSocket, asr: _AppState) -> None:
     last_partial = ""
 
     try:
-        while True:
-            data = await ws.receive_bytes()
-            chunk = _int16_to_float32(data)
-
+        async for chunk in _receive_audio(ws):
             # Hold the lock only for the decode + endpoint check + reset
             # sequence, which must be atomic w.r.t. the shared recognizer.
             # Network sends happen outside the lock so a slow client cannot
@@ -322,29 +353,20 @@ async def _handle_ws_online(ws: WebSocket, asr: _AppState) -> None:
                     asr.recognizer.reset(stream)
 
             if is_ep and text:
-                await ws.send_text(json.dumps({"type": "segment", "text": text}))
+                await _send(ws, type="segment", text=text)
                 last_partial = ""
             elif text and text != last_partial:
-                await ws.send_text(json.dumps({"type": "partial", "text": text}))
+                await _send(ws, type="partial", text=text)
                 last_partial = text
-
     except WebSocketDisconnect:
-        pass
-
-
-# ── Model directory constants (mirrors asr.py) ────────────────────────────────
-
-_OFFLINE_ONLY_TYPES = frozenset({
-    "nemo_transducer", "whisper", "nemo_ctc", "sense_voice", "moonshine",
-    "fire_red_asr", "cohere_transcribe", "ja", "ja-en", "ja-en-mls-5k",
-}) | frozenset(_ASR_OFFLINE_ONLY_TYPES)
-_OFFLINE_ONLY_NAME_PATTERNS = _ASR_OFFLINE_ONLY_NAME_PATTERNS
-_MODEL_TARGET = "zipformer-en-2023"
-_PARAKEET_TARGET = "parakeet-tdt-0.6b-v2-int8"
-_COHERE_TARGET = "cohere-transcribe-14-lang-int8"
-_REAZON_JA_TARGET = "reazonspeech-ja"
-_REAZON_JA_EN_TARGET = "reazonspeech-ja-en"
-_REAZON_JA_EN_MLS_TARGET = "reazonspeech-ja-en-mls-5k"
+        return
+    async with asr.online_lock:
+        text = await loop.run_in_executor(
+            None, _flush_tail, asr.recognizer, stream, asr.cfg.sample_rate
+        )
+    if text:
+        await _send(ws, type="segment", text=text)
+    await _finish(ws)
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -363,7 +385,8 @@ def parse_server_args() -> argparse.Namespace:
                         help="Use VAD-segmented offline pipeline "
                              "(required for Whisper, NeMo, Cohere, etc.)")
     parser.add_argument("--sample-rate", type=int, default=16000, metavar="HZ",
-                        help="Expected audio sample rate for incoming audio")
+                        help="Sample rate of the PCM sent to /ws "
+                             "(uploaded files are resampled to it)")
     parser.add_argument("--threads", type=int, default=4,
                         help="CPU thread count for ONNX runtime")
     parser.add_argument("--language", default="en", metavar="LANG",
@@ -391,55 +414,20 @@ def main() -> None:
 
 def _main_impl() -> None:
     args = parse_server_args()
-    args.model_type = args.model_type.lower()
-
     project_dir = Path(__file__).resolve().parent.parent
-
-    # Resolve model directory (mirrors asr.py logic)
-    if args.model_dir is None:
-        if args.model_type == "ja":
-            raw_model_dir = f"models/{_REAZON_JA_TARGET}"
-        elif args.model_type == "ja-en":
-            raw_model_dir = f"models/{_REAZON_JA_EN_TARGET}"
-        elif args.model_type == "ja-en-mls-5k":
-            raw_model_dir = f"models/{_REAZON_JA_EN_MLS_TARGET}"
-        elif args.model_type == "haas-ja":
-            raw_model_dir = f"models/{_HAAS_JA_TARGET}"
-        elif args.model_type == "cohere_transcribe":
-            raw_model_dir = f"models/{_COHERE_TARGET}"
-        elif (
-            args.offline
-            or args.model_type == "nemo_transducer"
-            or args.language.lower() in {"en", "eng"}
-        ):
-            raw_model_dir = f"models/{_PARAKEET_TARGET}"
-        else:
-            raw_model_dir = f"models/{_MODEL_TARGET}"
-    else:
-        raw_model_dir = args.model_dir
-    model_dir = Path(raw_model_dir)
-    if not model_dir.is_absolute():
-        model_dir = project_dir / model_dir
-
-    # Auto-detect offline-only models
-    offline = args.offline
-    model_name_lower = model_dir.name.lower()
-    if not offline and (
-        args.model_type in _OFFLINE_ONLY_TYPES
-        or any(pat in model_name_lower for pat in _OFFLINE_ONLY_NAME_PATTERNS)
-    ):
-        offline = True
-
-    # Remap ReazonSpeech aliases so sherpa-onnx uses auto-detect
-    model_type = args.model_type
-    if model_type in {"ja", "ja-en", "ja-en-mls-5k"}:
-        model_type = ""
+    model_dir = _select_model(args, project_dir)
+    offline = _uses_offline(args.model_type, model_dir.name, args.offline)
+    if args.offline and not offline:
+        logger.warning("Model '%s' is streaming-only; ignoring --offline.", model_dir.name)
+    if offline:
+        with print_errors():
+            check_vad_rate(args.sample_rate)
 
     cfg = Config(
         model_dir=str(model_dir),
         sample_rate=args.sample_rate,
         num_threads=args.threads,
-        model_type=model_type,
+        model_type=args.model_type,
         offline=offline,
         vad_type=args.vad_type,
         ten_vad_model=args.ten_vad_model,
