@@ -315,21 +315,21 @@ Phones are compared where the dictionary and the annotator agree on the phone
 `ctc` words typically start about 50 ms late and end about 35 ms early, because the
 model emits its symbols in spikes.
 
-**Indonesian boundaries** (`ctc`; 918 words in 147 recordings of 50 speakers, all
+**Indonesian boundaries** (`ctc`; 595 words in 100 recordings of 42 speakers, all
 aligned). The reference is [VoxCommunis](https://huggingface.co/datasets/pacscilab/VoxCommunis):
 word boundaries in Common Voice 17 that the Montreal Forced Aligner set, **not a
-person**, so part of the difference is the reference's own error. These speakers were
-not used to choose the model. It was trained on an older Common Voice release; the 124
-recordings that are certainly newer give the same result (mean 57 and 59 ms).
+person**, so part of the difference is the reference's own error. The model was trained
+on an older Common Voice release; these recordings were made later.
 
 | | mean | median | ≤ 20 ms | ≤ 50 ms | ≤ 100 ms |
 |---|---|---|---|---|---|
-| word start | 58 ms | 53 ms | 5.0% | 40.8% | 93.2% |
-| word end | 60 ms | 38 ms | 29.1% | 66.0% | 83.3% |
+| word start | 60 ms | 53 ms | 4.4% | 37.1% | 91.8% |
+| word end | 58 ms | 37 ms | 30.4% | 64.2% | 82.2% |
 
 As in English, words typically start about 50 ms late and end about 35 ms early.
 
-The model was chosen among three on 510 recordings of 51 other speakers. A multilingual
+The model was chosen among three on 510 recordings of 51 speakers. They include 22 of
+the 42 above; the other 20 give the same result (mean 58 ms for both). A multilingual
 aligner, [Fairforth/align-20m-v2](https://huggingface.co/Fairforth/align-20m-v2)
 (27 MB), put word starts closer (median 32 ms instead of 53 ms) but recognised
 Indonesian too poorly for `--quality-check`: 60% of the matching transcripts were
@@ -348,15 +348,17 @@ measured twice: a first run, before some bugs were fixed, gave an F1 of 94.3%.
 
 Found: 82.8% of removed, 93.8% of added and 96.9% of replaced words.
 
-The same thresholds, not tuned again, on the Indonesian recordings above (147 matching
-and 440 edited transcripts):
+The same thresholds, not tuned again, on the Indonesian recordings above (100 matching
+and 299 edited transcripts):
 
 | | precision | recall | F1 | matching transcripts flagged |
 |---|---|---|---|---|
-| `--quality-check` | 98.6% | 98.9% | 98.8% | 4.1% |
-| mean word `score` below 0.985 (best on the other speakers) | 78.3% | 91.6% | 84.4% | 76.2% |
+| `--quality-check` | 99.7% | 99.7% | 99.7% | 1.0% |
+| mean word `score` below 0.964 (best on the other speakers) | 85.9% | 85.6% | 85.8% | 42.0% |
 
-Found: 97.9% of removed, 99.3% of added and 99.3% of replaced words.
+Found: all removed and added words and 99.0% of replaced ones. An earlier run on another
+selection (147 recordings of 50 speakers, some of them older) gave an F1 of 98.8% and
+flagged 4.1% of the matching transcripts.
 
 **Not evaluated:** Japanese boundaries, morae and mismatch detection (no
 hand-labelled Japanese data was available; six recordings were only checked by

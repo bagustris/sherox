@@ -9,9 +9,10 @@ import pytest
 import sherox.align as align_module
 from benchmark_align import (
     best_threshold,
+    common_voice_split,
     detection_metrics,
-    dev_speakers,
     load_common_voice,
+    load_corpus,
     make_mismatches,
 )
 from sherox import ConfigError
@@ -366,8 +367,26 @@ class TestBenchmark:
         assert corpus[0].words == [("satu", 0.5, 1.25), ("ini", 1.25, 2.0)]
         assert corpus[0].phones == []
 
-    def test_dev_speakers_are_every_other_one(self):
-        assert dev_speakers({"d", "b", "a", "c"}) == {"a", "c"}
+        # Leaving out a speaker must not move the others between dev and test.
+        everyone = {u.speaker: u.split for u in load_common_voice(tmp_path)}
+        assert set(everyone) == {"a", "b"}
+        assert [(u.speaker, u.split) for u in load_common_voice(tmp_path, min_clip=11)] == [
+            ("b", everyone["b"])]
+
+    def test_common_voice_halves(self):
+        halves = [common_voice_split(f"speaker {i}") for i in range(1000)]
+        assert set(halves) == {"dev", "test"} and 450 < halves.count("dev") < 550
+
+    def test_timit_halves_are_every_other_speaker(self, tmp_path):
+        # The thresholds in quality.py were tuned on this dev half.
+        for speaker in ("dr1", "dr2", "dr3", "dr4"):
+            (tmp_path / speaker).mkdir()
+            for suffix, text in ((".wav", ""), (".wrd", "0 16000 a\n"), (".phn", "0 16000 ah\n")):
+                (tmp_path / speaker / f"si1{suffix}").write_text(text)
+        corpus = load_corpus(tmp_path)
+        assert [(u.speaker, u.split) for u in corpus] == [
+            ("dr1", "dev"), ("dr2", "test"), ("dr3", "dev"), ("dr4", "test")]
+        assert corpus[0].words == [("a", 0.0, 1.0)] and corpus[0].phones == [({"AH"}, 0.0, 1.0)]
 
     def test_metrics(self):
         truth = np.array([True, True, True, False, False])

@@ -468,14 +468,14 @@ curl -L $CV/audio/id/test/id_test_0.tar | tar x --strip-components=1 -C cv-id/cl
 curl -L $VC/textgrids/id_epi_textgrids17_acoustic17.zip -o textgrids.zip
 unzip -q textgrids.zip -d cv-id/textgrids
 
-ARGS="--common-voice cv-id --language id --min-clip 26000000"
+ARGS="--common-voice cv-id --language id --min-clip 27300000"
 python benchmark/benchmark_align.py boundaries $ARGS --split test
 python benchmark/benchmark_align.py mismatch $ARGS
 ```
 
-`--min-clip` skips older recordings, which the default model may have been trained on.
-Clips above 27,300,000 are certainly newer than the model. At most 5 recordings per
-speaker are used.
+`--min-clip` skips older recordings, which the default model may have been trained on:
+clips above 27,300,000 were recorded later. It does not move a speaker between `dev` and
+`test`. At most 5 recordings per speaker are used.
 
 ---
 

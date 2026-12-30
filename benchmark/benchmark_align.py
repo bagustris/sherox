@@ -26,6 +26,7 @@ import argparse
 import csv
 import random
 import re
+import zlib
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -57,6 +58,7 @@ class Utterance:
     words: list[tuple[str, float, float]]
     phones: list[tuple[set[str], float, float]]
     speaker: str
+    split: str          # "dev" or "test"; decisions may only be based on "dev"
 
 
 def _read_labels(path: Path) -> list[tuple[str, float, float]]:
@@ -84,15 +86,19 @@ def fold_phones(rows: list[tuple[str, float, float]]) -> list[tuple[set[str], fl
 
 
 def load_corpus(root: Path) -> list[Utterance]:
-    corpus = [
-        Utterance(wav, _read_labels(wav.with_suffix(".wrd")),
-                  fold_phones(_read_labels(wav.with_suffix(".phn"))), wav.parent.name)
-        for wav in sorted(root.glob("*/*.wav"))
+    wavs = [
+        wav for wav in sorted(root.glob("*/*.wav"))
         if wav.with_suffix(".wrd").is_file() and wav.with_suffix(".phn").is_file()
     ]
-    if not corpus:
+    if not wavs:
         raise SystemExit(f"No <speaker>/<utterance>.wav with .wrd and .phn files in {root}")
-    return corpus
+    dev = sorted({wav.parent.name for wav in wavs})[::2]
+    return [
+        Utterance(wav, _read_labels(wav.with_suffix(".wrd")),
+                  fold_phones(_read_labels(wav.with_suffix(".phn"))), wav.parent.name,
+                  "dev" if wav.parent.name in dev else "test")
+        for wav in wavs
+    ]
 
 
 def read_textgrid_words(path: Path) -> list[tuple[str, float, float]]:
@@ -100,6 +106,14 @@ def read_textgrid_words(path: Path) -> list[tuple[str, float, float]]:
     tier = path.read_text(encoding="utf-8").split('name = "words"')[1].split('name = "')[0]
     rows = re.findall(r'xmin = (\S+)\s+xmax = (\S+)\s+text = "(.*)"', tier)
     return [(word, float(start), float(end)) for start, end, word in rows if word]
+
+
+def common_voice_split(speaker: str) -> str:
+    """The half of a speaker, which must not depend on what else is in the corpus.
+
+    Otherwise another ``--min-clip`` would turn dev speakers into test speakers.
+    """
+    return "test" if zlib.crc32(speaker.encode()) % 2 else "dev"
 
 
 def load_common_voice(root: Path, min_clip: int = 0, per_speaker: int = 5) -> list[Utterance]:
@@ -120,15 +134,11 @@ def load_common_voice(root: Path, min_clip: int = 0, per_speaker: int = 5) -> li
             words = read_textgrid_words(grid)
             if words and not any(word.startswith("<") for word, _, _ in words):
                 clips[row["client_id"]] += 1
-                corpus.append(Utterance(clip, words, [], row["client_id"]))
+                corpus.append(Utterance(clip, words, [], row["client_id"],
+                                        common_voice_split(row["client_id"])))
     if not corpus:
         raise SystemExit(f"No clips with a TextGrid found in {root}")
     return corpus
-
-
-def dev_speakers(speakers: set[str]) -> set[str]:
-    """Half of the speakers. Decisions may only be based on these."""
-    return set(sorted(speakers)[::2])
 
 
 # ── Workers ──────────────────────────────────────────────────────────────────
@@ -189,7 +199,7 @@ def _judge(job: tuple[Utterance, list[str]]) -> list[dict]:
     _backend._log_probs = lambda _audio: log_probs          # the same for every transcript
     rows = []
     for kind, words in make_mismatches(utt, vocabulary).items():
-        row = {"kind": kind, "speaker": utt.speaker, "flagged": True, "score": 0.0}
+        row = {"kind": kind, "split": utt.split, "flagged": True, "score": 0.0}
         try:
             got = _backend.align_detailed(audio, _SR, words, _language, diagnostics=True)
             row["flagged"] = got.diagnostics.verdict == VERDICT_MISMATCH
@@ -231,9 +241,7 @@ def best_threshold(truth: np.ndarray, scores: np.ndarray) -> float:
 
 
 def print_detection(rows: list[dict], split: str) -> None:
-    dev = dev_speakers({r["speaker"] for r in rows})
-    parts = {"dev": [r for r in rows if r["speaker"] in dev],
-             "test": [r for r in rows if r["speaker"] not in dev]}
+    parts = {name: [r for r in rows if r["split"] == name] for name in ("dev", "test")}
 
     def columns(part):
         return (np.array([r["kind"] != "match" for r in part]),
@@ -280,8 +288,7 @@ def main() -> None:
     ) as pool:
         if args.task == "boundaries":
             if args.split:
-                dev = dev_speakers({u.speaker for u in corpus})
-                corpus = [u for u in corpus if (u.speaker in dev) == (args.split == "dev")]
+                corpus = [u for u in corpus if u.split == args.split]
             results = list(pool.map(_boundary_errors, corpus, chunksize=4))
             print(f"{len(corpus)} utterances, {len({u.speaker for u in corpus})} speakers, "
                   f"{sum('failed' in r for r in results)} not aligned at all")
