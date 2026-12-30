@@ -7,6 +7,7 @@ This module tells which words those are, and adds a user's own entries.
 import codecs
 import re
 import tempfile
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -20,7 +21,16 @@ _COMMON_WORDS = {"or": "ɔː ɹ", "her": "h ɜː", "per": "p ɜː", "seem": "sˈ
 # The lookup fails for words that touch these characters.
 _PUNCTUATION = str.maketrans({
     "‘": "'", "’": "'", "“": " ", "”": " ", '"': " ", "(": " ", ")": " ", "–": ", ", "—": ", ",
+    "\u2010": "-", "\u2011": "-", "\u2212": "-",         # hyphens and the minus sign
+    "\u00ad": "",                                       # soft hyphen
+    "、": ", ", "，": ", ", "。": ". ", "！": "! ", "？": "? ", "：": ": ", "；": "; ",
 })
+# The number rules read €80, but not 80€. A space would turn the hyphen of 80€-90€ into
+# a minus, so that one follows only before a letter or digit: 25°C.
+_UNITS = {"€": "euros", "£": "pounds", "°": "degrees"}
+_UNIT_AFTER_NUMBER = re.compile(r"(?<=\d)(?:\s*°|\s*[€£](?!\.?\d)|[€£])(?=(\w?))")
+# All but words, and what the number rules or the voices understand.
+_OTHER_SIGN = re.compile(r"[^\w \t\r\n'.,:;!?…$€£%&*+=/\\|~#@<>-]|[€£](?!\.?\d)")
 # 'hello' and dogs', but not it's
 _OUTER_APOSTROPHE = re.compile(r"(?<!\w)'|'(?!\w)")
 _WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
@@ -29,8 +39,10 @@ _NUMBER = re.compile(r"[0-9]+(?:st|nd|rd|th|am|pm)?")
 
 
 def normalize(text: str) -> str:
-    """Separate the words of *text* from quotes, brackets and dashes."""
-    return _OUTER_APOSTROPHE.sub(" ", text.translate(_PUNCTUATION))
+    """Separate the words of *text* from quotes, brackets, dashes and other signs."""
+    text = unicodedata.normalize("NFC", text).translate(_PUNCTUATION)
+    text = _UNIT_AFTER_NUMBER.sub(lambda m: f" {_UNITS[m[0][-1]]}{' ' if m[1] else ''}", text)
+    return _OUTER_APOSTROPHE.sub(" ", _OTHER_SIGN.sub(" ", text))
 
 
 def _entries(path: Path) -> Iterator[tuple[int, str, str]]:
@@ -42,7 +54,7 @@ def _entries(path: Path) -> Iterator[tuple[int, str, str]]:
     for number, line in enumerate(lines, 1):
         if line.strip() and not line.startswith("#"):
             word, _, phones = line.partition(_SEPARATOR)
-            yield number, word.strip(), phones.strip()
+            yield number, unicodedata.normalize("NFC", word.strip()), phones.strip()
 
 
 class EnglishLexicon:
@@ -100,6 +112,8 @@ def check_custom_lexicon(path: str | Path, tokens: str | Path) -> None:
         if unknown:
             raise ConfigError(
                 f"{where}: the voice has no phone {', '.join(map(repr, unknown))} in '{phones}'")
+        if normalize(word).split() != word.split():
+            raise ConfigError(f"{where}: '{word}' has a sign that is taken out of the text")
         empty = False
     if empty:
         raise ConfigError(f"The pronunciation dictionary is empty: {path}")

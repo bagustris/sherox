@@ -18,7 +18,7 @@ import sherox.tts_server as tts_srv  # noqa: E402
 from sherox import AudioError  # noqa: E402
 
 from .test_tts import (  # noqa: E402, F401
-    _REQUESTS, _audio, _default_dir, _stage, _stage_english, no_network, sherpa,
+    _REQUESTS, _audio, _default_dir, _stage, _stage_english, _stage_letters, no_network, sherpa,
 )
 
 
@@ -186,7 +186,10 @@ class TestVoices:
 
     @pytest.mark.parametrize("results, status", [
         ([_audio(), _audio()], 200),
+        ([_audio([])], 422),
+        ([_audio([]), _audio([])], 422),
         ([_audio([]), _audio()], 422),
+        ([_audio(), _audio([1e-5] * 100)], 422),
         ([_audio(), _audio([], 0)], 422),
         ([_audio(), _audio([float("nan")])], 500),
         ([_audio(), _audio([0.5], 0)], 500),
@@ -195,9 +198,19 @@ class TestVoices:
     def test_status_tells_unspeakable_text_from_a_fault(self, tmp_path, sherpa, post, results, status):
         _stage(_default_dir(tmp_path, "kor"), "kor")
         sherpa.OfflineTts.return_value.generate.side_effect = results
-        response = post("One. Two.", lang="kor")
+        response = post(" ".join(["One.", "Two."][:len(results)]), lang="kor")
         assert response.status_code == status
         assert (response.headers["content-type"] == "audio/wav") is (status == 200)
+
+    @pytest.mark.parametrize("lang, letters", [("zho", "你好"), ("eng-supertonic", "Helo")])
+    def test_text_in_unknown_letters(self, tmp_path, sherpa, post, lang, letters):
+        _stage_letters(_stage(_default_dir(tmp_path, lang), lang), lang, letters)
+        assert post(f"{letters}.", lang=lang).status_code == 200
+        sherpa.OfflineTts.return_value.generate.reset_mock()
+        response = post("გამა.", lang=lang)
+        assert response.status_code == 422
+        assert "გამა." in response.json()["detail"]
+        sherpa.OfflineTts.return_value.generate.assert_not_called()
 
     @pytest.mark.parametrize("lang", ["eng", "eng-kitten"])
     def test_missing_words(self, tmp_path, post, lang):
