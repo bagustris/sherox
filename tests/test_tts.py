@@ -7,12 +7,70 @@ from unittest.mock import MagicMock, patch, mock_open
 
 import numpy as np
 import pytest
+import soundfile
 
 import sherox.tts as tts_module
 from sherox import AudioError, ConfigError, SherpaError
 from sherox.config import TtsConfig
 
 from .test_utils import _make_archive
+
+
+def _stage(folder: Path, lang: str) -> Path:
+    """Create (empty) the files that the voice *lang* needs in *folder*."""
+    meta = tts_module._TTS_MODELS[lang]
+    folder.mkdir(parents=True, exist_ok=True)
+    names = meta["files"].values() if "files" in meta else [
+        meta[key] for key in ("model", "voices", "tokens", "lexicon") if key in meta]
+    for name in names:
+        (folder / name).write_text("h 1\nə 2\nl 3\n" if name == "tokens.txt" else "")
+    return folder
+
+
+def _default_dir(project: Path, lang: str) -> Path:
+    meta = tts_module._TTS_MODELS[lang]
+    return project / "models" / meta.get("folder", "") / meta["extracted"]
+
+
+def _stage_english(folder: Path) -> Path:
+    """Create the dictionary and number rules of the English voices in *folder*."""
+    (folder / "english-tn").mkdir(parents=True, exist_ok=True)
+    (folder / "english-tn" / "english_tn.fst").touch()
+    (folder / "lexicon-en-us.txt").write_text("hello || h ə l\nworld || h ə l\n")
+    return folder
+
+
+@pytest.fixture
+def sherpa():
+    """A sherpa-onnx whose voices make 0.5 s of sound for every text, at 44.1 kHz."""
+    mock = MagicMock()
+    mock.GenerationConfig.side_effect = SimpleNamespace
+
+    def read_lexicon(lexicon="", **paths):
+        """The dictionary can be a temporary file."""
+        mock.lexicon = Path(lexicon).read_text()
+
+    mock.OfflineTtsVitsModelConfig.side_effect = read_lexicon
+    mock.OfflineTtsKittenModelConfig.side_effect = read_lexicon
+    mock.OfflineTts.return_value.generate.side_effect = lambda *args, **kwargs: _audio()
+    with patch.dict("sys.modules", {"sherpa_onnx": mock}):
+        yield mock
+
+
+def _audio(samples=None, sample_rate=44100):
+    if samples is None:
+        samples = [0.5] * (sample_rate // 2)
+    return SimpleNamespace(samples=samples, sample_rate=sample_rate)
+
+
+@pytest.fixture
+def no_network():
+    """Fail the test on any attempt to download."""
+    with patch("urllib.request.urlopen", side_effect=AssertionError("network")) as urlopen, \
+         patch.object(tts_module, "_download_file", side_effect=AssertionError("network")) as get:
+        yield
+    urlopen.assert_not_called()
+    get.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -280,10 +338,7 @@ class TestEnsureModel:
 class TestBuildTts:
     def test_builds_successfully(self, tmp_path):
         meta = tts_module._TTS_MODELS["zho"]
-        model_dir = tmp_path / meta["extracted"]
-        model_dir.mkdir()
-        (model_dir / meta["model"]).touch()
-        (model_dir / meta["tokens"]).touch()
+        model_dir = _stage(tmp_path / meta["extracted"], "zho")
 
         mock_sherpa = MagicMock()
         mock_config = MagicMock()
@@ -327,10 +382,7 @@ class TestBuildTts:
 
     def test_exits_on_invalid_config(self, tmp_path):
         meta = tts_module._TTS_MODELS["zho"]
-        model_dir = tmp_path / meta["extracted"]
-        model_dir.mkdir()
-        (model_dir / meta["model"]).touch()
-        (model_dir / meta["tokens"]).touch()
+        model_dir = _stage(tmp_path / meta["extracted"], "zho")
 
         mock_sherpa = MagicMock()
         mock_config = MagicMock()
@@ -342,22 +394,12 @@ class TestBuildTts:
              pytest.raises(ConfigError):
             tts_module.build_tts(cfg, tmp_path)
 
-    @pytest.mark.parametrize("lang", ["deu", "fra", "spa", "ind"])
-    def test_voices_without_phonemes_name_one_that_works(self, tmp_path, lang):
-        """sherpa-onnx 2.0 returns no samples for them; nothing is downloaded either."""
-        with patch.object(tts_module, "_download_file") as download, \
-             pytest.raises(ConfigError, match=f"--lang {lang}-supertonic"):
-            tts_module.build_tts(TtsConfig(language=lang), tmp_path)
-        download.assert_not_called()
-        assert tts_module._TTS_MODELS[f"{lang}-supertonic"]["backend"] == "supertonic"
-
-    @pytest.mark.parametrize("lang, folder, config", [
-        ("eng", "models", "OfflineTtsVitsModelConfig"),
-        ("eng-kitten", "models/kitten", "OfflineTtsKittenModelConfig"),
+    @pytest.mark.parametrize("lang, config", [
+        ("eng", "OfflineTtsVitsModelConfig"),
+        ("eng-kitten", "OfflineTtsKittenModelConfig"),
     ])
-    def test_english_voices_get_dictionary_and_number_rules(self, tmp_path, lang, folder, config):
-        meta = tts_module._TTS_MODELS[lang]
-        (tmp_path / folder / meta["extracted"]).mkdir(parents=True)     # from an earlier version
+    def test_english_voices_get_dictionary_and_number_rules(self, tmp_path, sherpa, lang, config):
+        _stage(_default_dir(tmp_path, lang), lang)      # from an earlier version
 
         def fake_download(url, dest):
             if dest.suffix == ".txt":
@@ -365,15 +407,13 @@ class TestBuildTts:
             else:
                 _make_archive(dest, "english-tn/english_tn.fst")
 
-        sherpa = MagicMock()
-        with patch.dict("sys.modules", {"sherpa_onnx": sherpa}), \
-             patch.object(tts_module, "_download_file", side_effect=fake_download) as download:
+        with patch.object(tts_module, "_download_file", side_effect=fake_download) as download:
             tts_module.build_tts(TtsConfig(language=lang), tmp_path)
             tts_module.build_tts(TtsConfig(language=lang), tmp_path)
         assert download.call_count == 2         # the two files, once each
-        lexicon = getattr(sherpa, config).call_args.kwargs["lexicon"]
+        assert getattr(sherpa, config).call_count == 2
         rules = sherpa.OfflineTtsConfig.call_args.kwargs["rule_fsts"]
-        assert Path(lexicon).read_text() == "hello || h"
+        assert "\nhello || h\n" in sherpa.lexicon
         assert Path(rules).is_file()
 
     def test_piper_plus_exits_when_model_dir_given(self, tmp_path):
@@ -466,57 +506,46 @@ class TestSynthesiseToFile:
         assert samples.dtype == np.float32
         mock_sf.write.assert_not_called()
 
-    def test_writes_piper_plus_output(self):
-        mock_engine = MagicMock()
-        tts = SimpleNamespace(backend="piper_plus", model=mock_engine)
-        mock_wav = MagicMock()
-        mock_sf = MagicMock()
-        mock_sf.read.return_value = (np.array([0.1, 0.2], dtype=np.float32), 22050)
-        cfg = TtsConfig(language="jpn", output="out.wav")
-        with patch("wave.open") as mock_wave_open, \
-             patch.object(tts_module, "_require_soundfile", return_value=mock_sf):
-            mock_wave_open.return_value.__enter__.return_value = mock_wav
-            samples, sample_rate = tts_module.synthesise_to_file(tts, "こんにちは", cfg)
-        assert sample_rate == 22050
-        assert samples.dtype == np.float32
-        mock_engine.synthesize.assert_called_once()
-        mock_sf.read.assert_called_once_with("out.wav", dtype="float32")
+    @staticmethod
+    def _piper(*blocks: bytes):
+        """A Piper Plus voice that writes these blocks, one for each sentence."""
+        def synthesize(text, wav_file, **kwargs):
+            wav_file.setframerate(22050)
+            wav_file.setsampwidth(2)
+            wav_file.setnchannels(1)
+            for block in blocks:
+                wav_file.writeframes(block)
 
-    def test_reads_piper_plus_output_for_playback(self):
-        mock_engine = MagicMock()
-        tts = SimpleNamespace(backend="piper_plus", model=mock_engine)
-        mock_wav = MagicMock()
-        mock_sf = MagicMock()
-        mock_sf.read.return_value = (np.array([0.1, 0.2], dtype=np.float32), 22050)
-        cfg = TtsConfig(language="jpn", output="out.wav", play=True)
-        with patch("wave.open") as mock_wave_open, \
-             patch.object(tts_module, "_require_soundfile", return_value=mock_sf):
-            mock_wave_open.return_value.__enter__.return_value = mock_wav
-            samples, sample_rate = tts_module.synthesise_to_file(tts, "こんにちは", cfg)
-        assert sample_rate == 22050
-        assert samples.dtype == np.float32
-        mock_engine.synthesize.assert_called_once()
-        mock_sf.read.assert_called_once_with("out.wav", dtype="float32")
+        model = MagicMock()
+        model.synthesize.side_effect = synthesize
+        return SimpleNamespace(backend="piper_plus", model=model, language_id=0)
 
-    def test_piper_plus_no_save_uses_memory_buffer_for_playback(self):
-        mock_engine = MagicMock()
-        tts = SimpleNamespace(backend="piper_plus", model=mock_engine)
-        mock_wav = MagicMock()
-        mock_sf = MagicMock()
-        mock_sf.read.return_value = (np.array([0.1, 0.2], dtype=np.float32), 22050)
-        cfg = TtsConfig(language="jpn", output="out.wav", play=True, no_save=True)
-        with patch("wave.open") as mock_wave_open, \
-             patch.object(tts_module, "_require_soundfile", return_value=mock_sf):
-            mock_wave_open.return_value.__enter__.return_value = mock_wav
-            samples, sample_rate = tts_module.synthesise_to_file(tts, "こんにちは", cfg)
-        assert sample_rate == 22050
-        assert samples.dtype == np.float32
-        assert isinstance(mock_wave_open.call_args.args[0], tts_module.io.BytesIO)
-        assert isinstance(mock_sf.read.call_args.args[0], tts_module.io.BytesIO)
+    @pytest.mark.parametrize("options", [{}, {"play": True}, {"play": True, "no_save": True}])
+    def test_piper_plus_output(self, tmp_path, options):
+        out = tmp_path / "out.wav"
+        tts = self._piper(b"\x00\x40", b"\x00\xc0\x00\x00")
+        cfg = TtsConfig(language="jpn", output=str(out), speed=2.0, **options)
+        samples, sample_rate = tts_module.synthesise_to_file(tts, "こんにちは。はい。", cfg)
+        assert (samples.tolist(), samples.dtype, sample_rate) == ([0.5, -0.5, 0.0], np.float32, 22050)
+        assert tts.model.synthesize.call_args.kwargs == {
+            "speaker_id": 0, "length_scale": 0.5, "language_id": 0}
+        assert out.exists() is not cfg.no_save
+        if out.exists():
+            assert soundfile.read(out)[0].tolist() == [0.5, -0.5, 0.0]
+
+    @pytest.mark.parametrize("blocks", [
+        [], [b""], [b"\0" * 8], [b"\x00\x40", b""], [b"\x00\x40", b"\0" * 8],
+    ])
+    def test_piper_plus_without_speech_is_an_error(self, tmp_path, blocks):
+        out = tmp_path / "out.wav"
+        cfg = TtsConfig(language="jpn", output=str(out))
+        with pytest.raises(AudioError, match="No audio was made"):
+            tts_module.synthesise_to_file(self._piper(*blocks), "はい。いいえ。", cfg)
+        assert not out.exists()
 
     @pytest.mark.parametrize("lang, hint", [
         ("eng", "--lang eng-supertonic"), ("eng-kitten", "--lang eng-supertonic"),
-        ("zho", "voice knows no word of this text.$"),
+        ("zho", "voice probably knows no word of this text.$"),
     ])
     def test_no_samples_is_an_error_and_writes_no_file(self, tmp_path, lang, hint):
         model = MagicMock()
@@ -580,7 +609,7 @@ class TestMain:
     def _mock_tts(self):
         mock_tts = MagicMock()
         mock_audio = MagicMock()
-        mock_audio.samples = [0.0] * 100
+        mock_audio.samples = [0.1] * 100
         mock_audio.sample_rate = 22050
         mock_tts.generate.return_value = mock_audio
         return mock_tts
@@ -630,6 +659,17 @@ class TestMain:
              patch.object(tts_module, "build_tts", return_value=self._mock_tts()), \
              patch.object(tts_module, "_require_soundfile", return_value=mock_sf):
             tts_module.main()
+
+    @pytest.mark.parametrize("text", ["", "  \n", "...", "😀"])
+    def test_text_without_words_is_an_error_before_a_voice_is_loaded(self, text, capsys):
+        with patch("sys.argv", ["sherox.tts", "--text", text]), \
+             patch("sys.stdin.read", side_effect=AssertionError("must not wait for stdin")), \
+             patch.object(tts_module, "build_tts") as build, \
+             pytest.raises(SystemExit) as exit_info:
+            tts_module.main()
+        assert exit_info.value.code == 1
+        assert capsys.readouterr().err.count("[error]") == 1
+        build.assert_not_called()
 
     def test_main_exits_on_empty_text(self, tmp_path):
         with patch("sys.argv", ["sherox.tts"]), \
@@ -984,24 +1024,24 @@ class TestSupertonicTts:
 
     def test_kitten_model_is_loaded_once(self, tmp_path):
         """Every call built its own OfflineTts, so tts_server's cache had no effect."""
-        meta = tts_module._TTS_MODELS["eng-kitten"]
-        model_dir = tmp_path / "models" / "kitten" / meta["extracted"]
-        model_dir.mkdir(parents=True)
+        model_dir = _stage(_default_dir(tmp_path, "eng-kitten"), "eng-kitten")
+        _stage_english(tmp_path / "models")
         sherpa = MagicMock()
         generate = sherpa.OfflineTts.return_value.generate
         generate.return_value = MagicMock(samples=[0.5, -0.5], sample_rate=24000)
         cfg = TtsConfig(language="eng-kitten", speaker_id=3, speed=1.5, no_save=True)
-        with patch.dict("sys.modules", {"sherpa_onnx": sherpa}), \
-             patch.object(tts_module, "_english_frontend", return_value=("words.txt", "tn.fst")):
+        with patch.dict("sys.modules", {"sherpa_onnx": sherpa}):
             tts = tts_module.build_tts(cfg, tmp_path)
-            for text in ("Hello", "again"):
+            for text in ("Hello", "world"):
                 samples, sample_rate = tts_module.synthesise_to_file(tts, text, cfg)
         sherpa.OfflineTts.assert_called_once()
-        assert sherpa.OfflineTtsKittenModelConfig.call_args.kwargs == {
+        paths = dict(sherpa.OfflineTtsKittenModelConfig.call_args.kwargs)
+        assert Path(paths.pop("lexicon")).name == "lexicon.txt"
+        assert paths == {
             "model": str(model_dir / "model.int8.onnx"), "voices": str(model_dir / "voices.bin"),
-            "tokens": str(model_dir / "tokens.txt"), "lexicon": "words.txt"}
+            "tokens": str(model_dir / "tokens.txt")}
         assert [c.kwargs for c in generate.call_args_list] == [
-            {"text": "Hello", "sid": 3, "speed": 1.5}, {"text": "again", "sid": 3, "speed": 1.5}]
+            {"text": "Hello", "sid": 3, "speed": 1.5}, {"text": "world", "sid": 3, "speed": 1.5}]
         assert (samples.tolist(), sample_rate) == ([0.5, -0.5], 24000)
 
     def test_split_sentences(self):
@@ -1022,6 +1062,9 @@ class TestSupertonicTts:
         ("Version 2.0 costs $4.99. Buy it!", ["Version 2.0 costs $4.99.", "Buy it!"]),
         ("Wait... really?! Yes.\nNo.", ["Wait...", "really?!", "Yes.", "No."]),
         ("え！？本当。。。そう", ["え！？", "本当。。。", "そう"]),
+        # A part without words would become a noise, or nothing.
+        ("Hello. ... Bye. 😀", ["Hello. ...", "Bye. 😀"]),
+        ("... Hello. Bye.", ["... Hello.", "Bye."]),
         # Japanese often has narrow ? and !, without a space after them.
         ("元気?今日は3.5度です!寒い", ["元気?", "今日は3.5度です!", "寒い"]),
     ])
@@ -1105,3 +1148,368 @@ class TestSupertonicTts:
 
         assert mock_tts_instance.generate.call_count == 1
         assert len(samples) == 50  # edges trimmed, no pause inserted
+
+
+# ---------------------------------------------------------------------------
+# Voices without sound, and their replacements
+# ---------------------------------------------------------------------------
+
+_REPLACED = {
+    "deu": ("de", ["deu", "de", "ger", "de-de", "de_DE", "DEU"]),
+    "fra": ("fr", ["fra", "fr", "fre", "fr-fr", "fr_FR"]),
+    "spa": ("es", ["spa", "es", "es-es", "es_ES"]),
+    "ind": ("id", ["ind", "id", "id-id", "id_ID"]),
+}
+_REQUESTS = [(request, f"{lang}-supertonic", code)
+             for lang, (code, requests) in _REPLACED.items()
+             for request in [*requests, f"{lang}-supertonic"]]
+
+
+class TestResolveVoice:
+    @pytest.mark.parametrize("request_, voice, _", _REQUESTS)
+    def test_replaces_voices_without_sound(self, request_, voice, _):
+        told = []
+        assert tts_module.resolve_voice(request_, warn=told.append) == voice
+        if request_ == voice:
+            assert told == []
+        else:
+            [message] = told
+            for fact in (voice, "another speaker", "22050 Hz", "44100 Hz", "120 MB"):
+                assert fact in message
+
+    @pytest.mark.parametrize("lang", sorted(_REPLACED))
+    @pytest.mark.parametrize("options", [{"strict": True}, {"model_dir": "my/piper"}])
+    def test_strict_and_model_dir_do_not_replace(self, lang, options):
+        with pytest.raises(ConfigError, match=f"--lang {lang}-supertonic"):
+            tts_module.resolve_voice(lang, **options)
+
+    @pytest.mark.parametrize("request_, voice", [
+        ("en", "eng"), ("ja", "jpn"), ("zh", "zho"), ("eng-kitten", "eng-kitten"), ("ko", "kor"),
+    ])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_other_voices_are_unchanged(self, request_, voice, strict):
+        assert tts_module.resolve_voice(request_, strict=strict, warn=pytest.fail) == voice
+
+    @pytest.mark.parametrize("lang", ["xyz", "", "de-supertonic", "zho-supertonic"])
+    def test_unknown_language(self, lang):
+        with pytest.raises(ConfigError, match="Unsupported language"):
+            tts_module.resolve_voice(lang)
+
+    @pytest.mark.parametrize("request_, voice, code", _REQUESTS)
+    def test_python(self, tmp_path, sherpa, no_network, request_, voice, code):
+        _stage(_default_dir(tmp_path, voice), voice)
+        cfg = TtsConfig(language=request_, speaker_id=7, speed=1.5, num_threads=3, no_save=True)
+        tts = tts_module.build_tts(cfg, tmp_path)
+        _, sample_rate = tts_module.synthesise_to_file(tts, "Halo.", cfg)
+        assert sherpa.OfflineTtsModelConfig.call_args.kwargs["num_threads"] == 3
+        [call] = sherpa.OfflineTts.return_value.generate.call_args_list
+        text, generation = call.args
+        assert (text, generation.sid, generation.speed, generation.extra) == (
+            "Halo.", 7, 1.5, {"lang": code})
+        assert sample_rate == 44100
+
+    def test_command_line(self, tmp_path, sherpa, no_network, capsys):
+        out = tmp_path / "ind.wav"
+        _stage(tmp_path / "supertonic", "ind-supertonic")
+        with patch.object(tts_module, "_ensure_model", return_value=tmp_path / "supertonic"), \
+             patch("sys.argv", ["sherox.tts", "--lang", "id_ID", "--text", "Selamat pagi",
+                                "--output", str(out)]):
+            tts_module.main()
+        assert soundfile.info(out).samplerate == 44100
+        assert "Language: ind-supertonic" in capsys.readouterr().out
+
+    def test_command_line_strict(self, sherpa, no_network, capsys):
+        with patch("sys.argv", ["sherox.tts", "--lang", "de", "--strict-lang", "--text", "Hallo"]), \
+             pytest.raises(SystemExit) as exit_info:
+            tts_module.main()
+        assert exit_info.value.code == 1
+        assert "deu-supertonic instead" in " ".join(capsys.readouterr().err.split())
+        sherpa.OfflineTts.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Local model files
+# ---------------------------------------------------------------------------
+
+_VOICES = {     # voice -> the class that gets the paths
+    "eng": "OfflineTtsVitsModelConfig",
+    "eng-kitten": "OfflineTtsKittenModelConfig",
+    "zho": "OfflineTtsVitsModelConfig",
+    "rus": "OfflineTtsSupertonicModelConfig",
+}
+
+
+@pytest.mark.usefixtures("no_network")
+class TestLocalModels:
+    """Files that are there must be used without any download, also not of other files."""
+
+    @staticmethod
+    def _paths(sherpa, lang) -> dict[str, Path]:
+        paths = dict(getattr(sherpa, _VOICES[lang]).call_args.kwargs)
+        rules = sherpa.OfflineTtsConfig.call_args.kwargs["rule_fsts"]
+        if lang.startswith("eng"):
+            assert "\nhello || h ə l\n" in sherpa.lexicon         # what _stage_english() wrote
+            assert not Path(paths.pop("lexicon")).exists()
+        return {key: Path(p) for key, p in {**paths, "rules": rules}.items() if p}
+
+    @pytest.mark.parametrize("no_download", [False, True])
+    @pytest.mark.parametrize("lang", _VOICES)
+    def test_custom_directory_needs_nothing_else(self, tmp_path, sherpa, lang, no_download):
+        custom, project = _stage(tmp_path / "custom", lang), tmp_path / "project"
+        if lang.startswith("eng"):
+            _stage_english(custom)
+        cfg = TtsConfig(language=lang, model_dir=str(custom), no_download=no_download)
+        tts_module.build_tts(cfg, project)
+        paths = self._paths(sherpa, lang)
+        assert all(path.is_file() and path.is_relative_to(custom) for path in paths.values())
+        assert not project.exists()
+
+    @pytest.mark.parametrize("lang", _VOICES)
+    def test_staged_installation(self, tmp_path, sherpa, lang):
+        folder = _stage(_default_dir(tmp_path, lang), lang)
+        models = _stage_english(tmp_path / "models")
+        tts_module.build_tts(TtsConfig(language=lang, no_download=True), tmp_path)
+        paths = self._paths(sherpa, lang)
+        assert all(path.is_file() for path in paths.values())
+        if lang.startswith("eng"):
+            assert paths.pop("rules") == models / "english-tn" / "english_tn.fst"
+        assert all(path.parent == folder for path in paths.values())
+
+    @pytest.mark.parametrize("lang", ["eng", "eng-kitten"])
+    def test_custom_directory_with_staged_english_files(self, tmp_path, sherpa, lang):
+        custom = _stage(tmp_path / "custom", lang)
+        models = _stage_english(tmp_path / "project" / "models")
+        cfg = TtsConfig(language=lang, model_dir=str(custom))
+        tts_module.build_tts(cfg, tmp_path / "project")
+        paths = self._paths(sherpa, lang)
+        assert paths.pop("rules").is_relative_to(models)
+        assert all(path.parent == custom for path in paths.values())
+
+    @pytest.mark.parametrize("no_download", [False, True])
+    @pytest.mark.parametrize("lang", _VOICES)
+    def test_incomplete_custom_directory(self, tmp_path, sherpa, lang, no_download):
+        custom, project = _stage(tmp_path / "custom", lang), tmp_path / "project"
+        victims = sorted(custom.iterdir())[:2]
+        for victim in victims:
+            victim.unlink()
+        cfg = TtsConfig(language=lang, model_dir=str(custom), no_download=no_download)
+        with pytest.raises(ConfigError) as error:
+            tts_module.build_tts(cfg, project)
+        assert all(victim.name in str(error.value) for victim in victims)
+        assert not project.exists()
+
+    @pytest.mark.parametrize("lang", _VOICES)
+    def test_missing_custom_directory(self, tmp_path, sherpa, lang):
+        cfg = TtsConfig(language=lang, model_dir=str(tmp_path / "nowhere"))
+        with pytest.raises(ConfigError, match="Model directory not found"):
+            tts_module.build_tts(cfg, tmp_path / "project")
+        assert not (tmp_path / "project").exists()
+
+    @pytest.mark.parametrize("lang", ["deu", "deu-supertonic", "rus"])
+    def test_piper_directory_is_not_taken_for_supertonic(self, tmp_path, sherpa, lang):
+        piper = _stage(tmp_path / "piper", "deu")
+        with pytest.raises(ConfigError):
+            tts_module.build_tts(TtsConfig(language=lang, model_dir=str(piper)), tmp_path / "project")
+        sherpa.OfflineTts.assert_not_called()
+        assert not (tmp_path / "project").exists()
+
+    @pytest.mark.parametrize("lang", _VOICES)
+    def test_no_download_names_the_missing_directory(self, tmp_path, sherpa, lang):
+        with pytest.raises(ConfigError, match="downloads are off") as error:
+            tts_module.build_tts(TtsConfig(language=lang, no_download=True), tmp_path)
+        assert str(_default_dir(tmp_path, lang)) in str(error.value)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("lang", ["eng", "eng-kitten"])
+    def test_no_download_names_the_missing_english_files(self, tmp_path, sherpa, lang):
+        custom = _stage(tmp_path / "custom", lang)
+        cfg = TtsConfig(language=lang, model_dir=str(custom), no_download=True)
+        with pytest.raises(ConfigError, match="downloads are off") as error:
+            tts_module.build_tts(cfg, tmp_path / "project")
+        for name in ("lexicon-en-us.txt", "english_tn.fst"):
+            assert name in str(error.value)
+        assert not (tmp_path / "project").exists()
+
+    def test_no_download_uses_the_shared_cache(self, tmp_path, sherpa, monkeypatch):
+        monkeypatch.setenv("SHEROX_CACHE_DIR", str(tmp_path / "cache"))
+        meta = tts_module._TTS_MODELS["zho"]
+        _stage(tmp_path / "cache" / f"tts_zho__{meta['extracted']}", "zho")
+        tts_module.build_tts(TtsConfig(language="zho", no_download=True), tmp_path / "project")
+        assert self._paths(sherpa, "zho")["model"].is_file()
+
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_no_download_piper_plus(self, tmp_path, staged):
+        """piper-plus downloads by itself, but not in find_voice()."""
+        folder = tmp_path / "models" / "piper-plus"
+        names = tts_module._TTS_MODELS["jpn"]["files"]
+        if staged:
+            folder.mkdir(parents=True)
+            for name in names:
+                (folder / name).touch()
+        piper = MagicMock()
+        piper.find_voice.return_value = [folder / name for name in names]
+        cfg = TtsConfig(language="jpn", no_download=True)
+        with patch.object(tts_module, "_require_piper_plus", return_value=piper):
+            if staged:
+                assert tts_module.build_tts(cfg, tmp_path).backend == "piper_plus"
+            else:
+                with pytest.raises(ConfigError, match="config.json"):
+                    tts_module.build_tts(cfg, tmp_path)
+                assert not folder.exists()
+        piper.ensure_voice_exists.assert_not_called()
+
+    def test_incomplete_default_directory_says_what_to_do(self, tmp_path, sherpa):
+        folder = _stage(_default_dir(tmp_path, "rus"), "rus")
+        (folder / "voice.bin").unlink()
+        with pytest.raises(ConfigError, match="lacks voice.bin. Delete the directory"):
+            tts_module.build_tts(TtsConfig(language="rus"), tmp_path)
+
+    def test_command_line_options(self, tmp_path):
+        with patch("sys.argv", [
+            "sherox.tts", "--text", "Hi", "--lang", "eng", "--model-dir", "voice",
+            "--no-download", "--lexicon", "words.txt", "--strict-lang",
+        ]), patch.object(tts_module, "build_tts", side_effect=ConfigError) as build, \
+             pytest.raises(SystemExit):
+            tts_module.main()
+        cfg = build.call_args.args[0]
+        assert (cfg.model_dir, cfg.no_download, cfg.lexicon, cfg.strict_language) == (
+            "voice", True, "words.txt", True)
+
+
+# ---------------------------------------------------------------------------
+# What a voice returns
+# ---------------------------------------------------------------------------
+
+_SENTENCES = "One. Two."
+
+
+class TestCheckAudio:
+    """An unusable result for one sentence must not become a file with a gap or a pause."""
+
+    BAD = [
+        # what the voice makes of each sentence; the error
+        ([_audio([], 44100)], AudioError),
+        ([_audio([], 0)], AudioError),
+        ([_audio([]), _audio([])], AudioError),
+        ([_audio([0.0] * 100)], AudioError),
+        ([_audio(), _audio([0.0] * 100)], AudioError),
+        ([_audio(), _audio([])], AudioError),
+        ([_audio([]), _audio()], AudioError),
+        ([_audio([0.5, float("nan")])], SherpaError),
+        ([_audio(), _audio([float("inf")])], SherpaError),
+        ([_audio([0.5], 0)], SherpaError),
+        ([_audio([0.5], -1)], SherpaError),
+        ([_audio([0.5], float("nan"))], SherpaError),
+        ([_audio([0.5], None)], SherpaError),
+        ([_audio(), _audio(sample_rate=22050)], SherpaError),
+    ]
+
+    @pytest.mark.parametrize("results, error", BAD)
+    def test_supertonic(self, tmp_path, sherpa, results, error):
+        out = tmp_path / "out.wav"
+        model = MagicMock()
+        model.generate.side_effect = results
+        tts = SimpleNamespace(backend="supertonic", model=model, lang_code="en")
+        text = " ".join(_SENTENCES.split()[:len(results)])
+        with pytest.raises(SherpaError) as raised:
+            tts_module.synthesise_to_file(tts, text, TtsConfig(output=str(out)))
+        assert raised.type is error         # an AudioError is a SherpaError, too
+        assert not out.exists()
+
+    @pytest.mark.parametrize("results, error", [bad for bad in BAD if len(bad[0]) == 1])
+    @pytest.mark.parametrize("lang", ["eng", "eng-kitten", "zho"])
+    def test_other_voices(self, tmp_path, lang, results, error):
+        out = tmp_path / "out.wav"
+        model = MagicMock()
+        model.generate.side_effect = results
+        tts = SimpleNamespace(backend=tts_module._TTS_MODELS[lang]["backend"], model=model)
+        with pytest.raises(SherpaError) as raised:
+            tts_module.synthesise_to_file(tts, "One.", TtsConfig(language=lang, output=str(out)))
+        assert raised.type is error
+        assert not out.exists()
+
+    @pytest.mark.parametrize("backend", ["sherpa_onnx", "kitten", "supertonic", "piper_plus"])
+    @pytest.mark.parametrize("text", ["", " \n", "...", "。", "😀"])
+    def test_text_without_words(self, tmp_path, backend, text):
+        out, model = tmp_path / "out.wav", MagicMock()
+        with pytest.raises(AudioError, match="nothing to speak"):
+            tts_module.synthesise_to_file(
+                SimpleNamespace(backend=backend, model=model), text, TtsConfig(output=str(out)))
+        assert model.mock_calls == []
+        assert not out.exists()
+
+    def test_error_names_the_sentence(self, sherpa):
+        model = MagicMock()
+        model.generate.side_effect = [_audio(), _audio([])]
+        tts = SimpleNamespace(backend="supertonic", model=model, lang_code="en")
+        with pytest.raises(AudioError, match="'Two.'"):
+            tts_module.synthesise_to_file(tts, _SENTENCES, TtsConfig(no_save=True))
+
+
+# ---------------------------------------------------------------------------
+# English dictionary
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("lang", ["eng", "eng-kitten"])
+class TestEnglishDictionary:
+    def _build(self, tmp_path, lang, **options):
+        _stage(_default_dir(tmp_path, lang), lang)
+        _stage_english(tmp_path / "models")
+        return tts_module.build_tts(TtsConfig(language=lang, no_download=True, **options), tmp_path)
+
+    def test_unknown_words_are_named(self, tmp_path, sherpa, lang):
+        tts = self._build(tmp_path, lang)
+        assert tts_module.missing_words(tts, "Hello Sherox world, sherox!") == ["Sherox", "sherox"]
+        assert tts_module.missing_words(tts, "Hello world 5.") == []
+
+    @pytest.mark.parametrize("text", ["Sherox.", "Sherox, sherox!"])
+    def test_punctuation_does_not_hide_that_no_word_is_known(self, tmp_path, sherpa, lang, text):
+        """The voice makes a short noise of the full stop."""
+        tts, out = self._build(tmp_path, lang), tmp_path / "out.wav"
+        with pytest.raises(AudioError, match="probably knows no word"):
+            tts_module.synthesise_to_file(tts, text, TtsConfig(language=lang, output=str(out)))
+        assert not out.exists()
+
+    def test_own_words(self, tmp_path, sherpa, lang):
+        words = tmp_path / "words.txt"
+        words.write_text("# names\nSherox || h ə\nhello || l\n")
+        tts = self._build(tmp_path, lang, lexicon=str(words))
+        # The last entry of a word counts.
+        assert sherpa.lexicon.endswith(
+            "\nhello || h ə l\nworld || h ə l\n\nSherox || h ə\nhello || l\n")
+        assert tts_module.missing_words(tts, "Hello sherox") == []
+        merged = Path(getattr(sherpa, _VOICES[lang]).call_args.kwargs["lexicon"])
+        assert not merged.exists()
+
+    @pytest.mark.parametrize("content, message", [
+        ("Sherox || h Q", "line 1: the voice has no phone 'Q'"),
+        ("Sherox || h\nother h", "line 2: expected 'word || phones'"),
+        ("Sherox ||", "line 1: expected"),
+        ("# nothing", "is empty"),
+        (None, "not found"),
+    ])
+    def test_unusable_own_words(self, tmp_path, sherpa, capsys, lang, content, message):
+        words = tmp_path / "words.txt"
+        if content is not None:
+            words.write_text(content)
+        with pytest.raises(ConfigError, match=message):
+            self._build(tmp_path, lang, lexicon=str(words))
+        assert capsys.readouterr().err.count("[error]") == 1
+        sherpa.OfflineTts.assert_not_called()
+
+    def test_command_line_warns(self, tmp_path, sherpa, capsys, lang):
+        tts = self._build(tmp_path, lang)
+        with patch.object(tts_module, "build_tts", return_value=tts), \
+             patch("sys.argv", ["sherox.tts", "--lang", lang, "--text", "Hello Sherox",
+                                "--output", str(tmp_path / "out.wav")]):
+            tts_module.main()
+        message = " ".join(capsys.readouterr().err.split())
+        assert "leave out" in message and "Sherox" in message
+
+
+def test_own_words_need_an_english_dictionary(tmp_path, sherpa, no_network):
+    words = tmp_path / "words.txt"
+    words.write_text("Sherox || h")
+    for lang in ("eng-supertonic", "zho", "jpn"):
+        with pytest.raises(ConfigError, match="--lexicon"):
+            tts_module.build_tts(TtsConfig(language=lang, lexicon=str(words)), tmp_path)

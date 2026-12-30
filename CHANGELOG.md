@@ -78,6 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional extra `sherox[kws]` (sentencepiece), needed for plain-text keywords.
 - `sherox.tts`: the Supertonic voices `eng-supertonic`, `deu-supertonic`, `fra-supertonic`
   and `spa-supertonic`.
+- `sherox.tts` and `sherox.tts_server` `--no-download`: offline mode that never uses the
+  network; an error names the model files that are missing. `TTS_MODEL.md` lists what to
+  install by hand (#30).
+- `sherox.tts` and `sherox.tts_server` `--lexicon PATH`: pronunciations to add to the
+  dictionary of the English voices `eng` and `eng-kitten`. Both commands also warn about
+  words that these voices will probably leave out; the server lists them in the
+  `X-Sherox-Missing-Words` header (#31).
+- `benchmark/benchmark_tts.py`: compares the English voices on names, possessives,
+  acronyms, numbers, dates and currency. Results are in `TTS_MODEL.md` (#31).
 - `sherox.predict` checks the output `shape` of a bundle against the graph, accepts
   every capitalization of `level` (openSMILE writes `Functionals`), and refuses bundles
   with several targets (#20).
@@ -98,9 +107,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sherox.wake --wav` with an empty file is an error, as in the other commands.
 - `sherox.tts_server` answers 422 instead of 500 for invalid requests and unsupported
   languages, and also for a `speed` of 0 or less, which was accepted.
-- `sherox.tts --lang deu`, `fra`, `spa` and `ind` stop with an error that names the
-  Supertonic voice to use. sherpa-onnx 2.0 removed espeak-ng, without which these voices
-  make no sound.
+- `sherox.tts --lang deu`, `fra`, `spa` and `ind` use the Supertonic voice of the language,
+  with a warning: another speaker, 44100 instead of 22050 Hz, and a download of ~120 MB.
+  sherpa-onnx 2.0 removed espeak-ng, without which the old voices make no sound. With
+  `--strict-lang` or `--model-dir` these languages are an error. `sherox.tts_server` names
+  the voice that it used in the `X-Sherox-Voice` header (#30).
+- `sherox.tts --model-dir` downloads only the shared English files, if they are neither in
+  that directory nor in `models/`, and names the files that the directory lacks (#30).
 - `sherox[server]` needs Pydantic 2.4 or newer; `sherox.tts_server` cannot use older versions.
 - `sherox[tts-ja]` installs `piper-plus` 1.x; `sherox.tts` cannot use 2.x.
 - Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja
@@ -153,6 +166,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and number rules of the sherpa-onnx project, downloaded on first use; words that the
   dictionary lacks, such as rare names, are left out. A text without any known word is
   an error (status 422 in `sherox.tts_server`).
+- `sherox.tts` and `sherox.tts_server` never report success for incomplete speech: blank
+  text, and a sentence for which the voice makes no sound, are an error (status 422), and
+  so is audio with an invalid sample rate or invalid samples (status 500). No file is
+  written then. Such sentences used to become silence (#31).
+- `sherox.tts --lang eng-kitten` ignored `--model-dir` (#30).
 - `sherox.tts` with Supertonic voices no longer pauses inside numbers and web addresses
   (`3.14`, `example.com`), and `sherox.tts_server` loads the `eng-kitten` model only once.
 - `sherox.sid --enroll "John Smith"`: a name with spaces made the speaker file unreadable.

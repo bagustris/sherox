@@ -12,6 +12,7 @@ Tools for evaluating live-asr-sherpa models on accuracy, speed, and composite sc
 | [`benchmark_jsut.py`](#benchmark_jsutpy--japanese-jsut-basic5000) | [JSUT Basic5000](https://huggingface.co/datasets/japanese-asr/ja_asr.jsut_basic5000) (HuggingFace) | Japanese | KER / CER |
 | [`benchmark_jvs.py`](#benchmark_jvspy--japanese-jvs-corpus) | [JVS corpus](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus) (local) | Japanese | KER / CER |
 | [`benchmark_align.py`](#benchmark_alignpy--forced-alignment-timit) | [TIMIT sample](https://www.nltk.org/nltk_data/), Common Voice + [VoxCommunis](https://huggingface.co/datasets/pacscilab/VoxCommunis) (local) | English, Indonesian | Boundary error (ms), mismatch-detection F1 |
+| [`benchmark_tts.py`](#benchmark_ttspy--english-voices) | Built-in sentences | English | WER of a recogniser, terms heard |
 | [`bench_resample.py`](#bench_resamplepy--resampler-quality) | Synthetic signal | — | SNR / passband ripple |
 | [`update_asr_leaderboard_jp.py`](#updating-the-japanese-asr-leaderboard) | — | Japanese | Regenerates [`ASR_LEADERBOARD_JP.md`](ASR_LEADERBOARD_JP.md) |
 
@@ -476,6 +477,25 @@ python benchmark/benchmark_align.py mismatch $ARGS
 `--min-clip` skips older recordings, which the default model may have been trained on:
 clips above 27,300,000 were recorded later. It does not move a speaker between `dev` and
 `test`. At most 5 recordings per speaker are used.
+
+---
+
+## benchmark_tts.py — English Voices
+
+Lets the English voices of `sherox.tts` read the same 35 sentences with names, possessives,
+acronyms, numbers, dates and currency, and compares what a recogniser writes down with the
+text. It also measures speed and memory. The results are in
+[`TTS_MODEL.md`](../TTS_MODEL.md#comparison-of-the-english-voices).
+
+```bash
+sherox.asr --wav data/happy_50_gtts.wav       # downloads the recogniser, ~480 MB
+python benchmark/benchmark_tts.py --save-dir wavs --output tts.json
+```
+
+Listen to the files in `wavs/` as well: a recogniser misses names even when they are spoken
+well, and it does not tell whether a voice sounds natural. `tts.json` has what it heard for
+each sentence. The unit tests do not run this, because it needs the real models (~230 MB for
+the voices) and about a minute.
 
 ---
 

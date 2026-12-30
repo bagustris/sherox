@@ -145,12 +145,23 @@ class TtsConfig:
     """Configuration for the TTS module (sherox.tts)."""
 
     # Directory where the TTS model lives (auto-resolved from language if empty).
+    # It must hold the files of the voice that `language` names.
     model_dir: str = ""
 
     # ISO 639-3 language code.
-    # Supported: "eng", "deu", "fra", "spa", "ind", "zho", "jpn".
+    # The keys of tts._TTS_MODELS, e.g. "eng", "zho", "jpn", "kor", "deu-supertonic".
     # Short aliases are also accepted (e.g., "en", "de", "zh", "ja").
     language: str = "eng"
+
+    # "deu", "fra", "spa" and "ind" are an error instead of being replaced by the
+    # Supertonic voice of the language.
+    strict_language: bool = False
+
+    # Never use the network: model files that are missing are an error.
+    no_download: bool = False
+
+    # Pronunciations that extend the English dictionary ("eng" and "eng-kitten" only).
+    lexicon: str = ""
 
     speaker_id: int = 0
     speed: float = 1.0

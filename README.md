@@ -240,10 +240,14 @@ See [ASR_MODEL.md](ASR_MODEL.md) for the complete supported ASR model catalog, g
 --file PATH             Read text from a file
 --lang LANG             ISO 639-3 language code (default: eng)
                         eng = English (Sherpa-ONNX Piper VITS)
-                        ind-supertonic = Indonesian (Supertonic-3)
+                        eng-supertonic = English (Supertonic-3), leaves out fewer words
                         jpn = Japanese (Piper Plus Tsukuyomi)
+--strict-lang           Stop for deu, fra, spa and ind instead of using the Supertonic
+                        voice of the language (their Piper voices make no sound any more)
 --model-dir PATH        Custom Sherpa-ONNX TTS model directory
                         (not used for the built-in Japanese Piper Plus backend)
+--no-download           Never use the network; missing model files are an error
+--lexicon PATH          Pronunciations to add to the dictionary of eng and eng-kitten
 --speaker-id N          Speaker identity index for multi-speaker models
 --speed F               Speech rate multiplier (default: 1.0)
 --output PATH           Output WAV file path (default: output.wav; use none or - with --play to skip saving)
@@ -268,7 +272,7 @@ sherox.tts --text "Hello world" --play --output none
 sherox.tts --text "こんにちは、今日は良い天気ですね。" --lang jpn
 ```
 
-See [TTS_MODEL.md](TTS_MODEL.md) for the supported built-in TTS languages, backends, and model details.
+See [TTS_MODEL.md](TTS_MODEL.md) for the supported built-in TTS languages, backends, and model details, the [words that the English voices leave out](TTS_MODEL.md#missing-english-words), and [using `sherox.tts` without network access](TTS_MODEL.md#without-network-access).
 
 ## Practical Examples
 
@@ -567,6 +571,7 @@ sherox/
 ├── audio_features.py  # openSMILE features from audio for ONNX bundles
 ├── hub.py         # ONNX bundles from Hugging Face, pinned to a commit
 ├── tts.py         # sherox.tts — Text-to-speech CLI
+├── english_lexicon.py  # Pronunciation dictionary of the English voices
 ├── wake.py        # sherox.wake — Wake-word detection CLI
 ├── asr_engine.py  # Unified model loading: ASR, VAD, diarization, embeddings
 ├── streaming.py   # Streaming & offline decode loops; rich terminal output
@@ -585,6 +590,7 @@ sherox/
 | `audio_features.py` | Computes the features a bundle declares from audio, or refuses |
 | `hub.py` | Downloads, verifies and caches ONNX bundles from Hugging Face |
 | `tts.py` | Text-to-speech synthesis and playback |
+| `english_lexicon.py` | Predicts the words that the English voices leave out; adds a user's pronunciations |
 | `wake.py` | Wake-word detection from microphone or WAV using custom `livekit-wakeword` ONNX models |
 | `asr_engine.py` | Builds `OnlineRecognizer`, `OfflineRecognizer`, `VoiceActivityDetector`, `OfflineSpeakerDiarization`, and `SpeakerEmbeddingExtractor` |
 | `streaming.py` | Feeds audio chunks to the recognizer; runs ASR and diarization concurrently; renders colour-coded output via `rich` |

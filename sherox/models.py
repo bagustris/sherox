@@ -163,10 +163,10 @@ _ASR_MODELS: list[tuple[str, str, str, str, str]] = [
 _TTS_MODELS: list[tuple[str, str, str, str, str]] = [
     ("eng (vits-piper-en_US-amy-medium)",   "en",  "offline", "~50 MB",  "Piper VITS English US (Amy)"),
     ("eng-kitten (kitten-nano-en-v0_8-int8)", "en", "offline", "~25 MB", "Kitten TTS Nano v0.8, quantized, 8 speakers"),
-    ("deu (vits-piper-de_DE-thorsten-medium)", "de", "offline", "~50 MB", "Piper VITS German (no sound with sherpa-onnx 2.0; use deu-supertonic)"),
-    ("fra (vits-piper-fr_FR-upmc-medium)",   "fr",  "offline", "~50 MB",  "Piper VITS French (no sound with sherpa-onnx 2.0; use fra-supertonic)"),
-    ("spa (vits-piper-es_ES-mls_10246-medium)", "es", "offline", "~50 MB", "Piper VITS Spanish (no sound with sherpa-onnx 2.0; use spa-supertonic)"),
-    ("ind (vits-piper-id_ID-news_tts-medium)", "id", "offline", "~50 MB", "Piper VITS Indonesian (no sound with sherpa-onnx 2.0; use ind-supertonic)"),
+    ("deu (vits-piper-de_DE-thorsten-medium)", "de", "offline", "~50 MB", "Piper VITS German (no sound with sherpa-onnx 2.0; replaced by deu-supertonic)"),
+    ("fra (vits-piper-fr_FR-upmc-medium)",   "fr",  "offline", "~50 MB",  "Piper VITS French (no sound with sherpa-onnx 2.0; replaced by fra-supertonic)"),
+    ("spa (vits-piper-es_ES-mls_10246-medium)", "es", "offline", "~50 MB", "Piper VITS Spanish (no sound with sherpa-onnx 2.0; replaced by spa-supertonic)"),
+    ("ind (vits-piper-id_ID-news_tts-medium)", "id", "offline", "~50 MB", "Piper VITS Indonesian (no sound with sherpa-onnx 2.0; replaced by ind-supertonic)"),
     ("zho (vits-icefall-zh-aishell3)", "zh", "offline", "~50 MB", "VITS Mandarin Chinese (AiShell3, 174 speakers)"),
     ("jpn (ja_JP-tsukuyomi-chan-medium)", "ja", "offline", "~40 MB", "Piper Plus Japanese (Tsukuyomi; needs sherox[tts-ja])"),
     (
