@@ -447,6 +447,9 @@ class TestManifest:
         (lambda m: m["prediction"].update(source="value"), "'source'"),
         (lambda m: m.pop("prediction"), "missing 'prediction'"),
         (lambda m: m.update(targets=["emotion", "age"]), "several targets"),
+        (lambda m: m.update(targets=["age"]), "does not match target 'emotion'"),
+        (lambda m: m.update(target="", targets=[7]), "does not match target"),
+        (lambda m: m.update(targets="emotion"), "'targets' .* must be of type list"),
         (lambda m: m.update(target=["emotion", "age"]), "'target' .* must be of type str"),
         (lambda m: _probabilities_shape(m, [None, 7]), r"does not match \[batch, 3\]"),
         (lambda m: _probabilities_shape(m, [None]), r"does not match \[batch, 3\]"),
@@ -475,6 +478,15 @@ class TestManifest:
     def test_accepted(self, clf_dir, change):
         edit_manifest(clf_dir, change)
         assert OnnxBundle(clf_dir).predict(X_TEST, COLUMNS).predictions
+
+    def test_single_name_in_targets_is_the_target(self, clf_dir):
+        def change(m):
+            m.pop("target")
+            m["targets"] = ["emotion"]
+        edit_manifest(clf_dir, change)
+        bundle = OnnxBundle(clf_dir)
+        assert bundle.spec.target == "emotion"
+        assert bundle.predict(X_TEST, COLUMNS).predictions
 
     def test_output_shape_of_a_fixed_batch(self, tmp_path, regressor):
         path = write_bundle(tmp_path / "b", regressor, task="regression", batch=1,
