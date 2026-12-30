@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output is unchanged.
 - `benchmark/benchmark_align.py`: word and phone boundary error and mismatch
   detection on hand-labelled TIMIT data. Results are in `ALIGN_MODEL.md`.
+- `sherox.align --language id`: Indonesian forced alignment with a wav2vec2 CTC
+  model (auto-downloaded, ~317 MB). It needs no extra beyond `sherox[align]`.
+  `benchmark/benchmark_align.py` can now measure other languages on Common Voice
+  recordings with VoxCommunis word boundaries (`--common-voice`, `--language`).
 - `sherox.align --language ja`: Japanese forced alignment with a hiragana
   wav2vec2 CTC model (auto-downloaded, ~317 MB). Unspaced text is segmented
   into words, and kanji, katakana, numbers and dates are converted to their

@@ -11,6 +11,13 @@ sherox.align --wav audio.wav --transcript transcript.txt \
              --language en --output alignment.json
 ```
 
+For Indonesian, pass `--language id` (same extra; see [Indonesian](#indonesian)):
+
+```bash
+sherox.align --wav audio.wav --transcript transcript.txt \
+             --language id --output alignment.json
+```
+
 For Japanese, install the `align-ja` extra and pass `--language ja` (see
 [Japanese](#japanese)):
 
@@ -64,14 +71,17 @@ not change when a backend is added.
 | Model | Language | Size | Location |
 |-------|----------|------|----------|
 | `wav2vec2-base-960h` (int8 ONNX, [Xenova export](https://huggingface.co/Xenova/wav2vec2-base-960h)) | `en` | ~95 MB | `~/.cache/sherox/models/wav2vec2-base-960h-onnx` (auto-downloaded on first use; override the cache root with `SHEROX_CACHE_DIR`) |
+| `wav2vec2-large-xlsr-indonesian` (int8 ONNX, [nauvalwastaken export](https://huggingface.co/nauvalwastaken/wav2vec2-large-xlsr-indonesian-onnx) of [indonesian-nlp/wav2vec2-large-xlsr-indonesian](https://huggingface.co/indonesian-nlp/wav2vec2-large-xlsr-indonesian)) | `id` | ~317 MB | `~/.cache/sherox/models/wav2vec2-large-xlsr-indonesian-onnx` (same) |
 | `wav2vec2-japanese-hiragana` (ONNX, [juujika export](https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx), pinned revision) | `ja` | ~317 MB | `~/.cache/sherox/models/wav2vec2-japanese-hiragana-onnx` (same) |
 | `en-us` (inside the `pocketsphinx` package, with the CMU pronouncing dictionary; BSD licence) | `en` | ~30 MB | installed with `sherox[align-phone]` |
 
-Both downloads are pinned to a revision. `wav2vec2-base-960h` is Apache-2.0.
+All downloads are pinned to a revision. `wav2vec2-base-960h` and
+`wav2vec2-large-xlsr-indonesian` are Apache-2.0. The weights of the Indonesian
+export were compared with the original model: they are the same, rounded to 8 bits.
 The `model` field of the output names the model, including the PocketSphinx version.
 
-`--language` selects the model; languages other than **English and Japanese**
-are rejected with an error. The Japanese model's repository has no model card
+`--language` selects the model; languages other than **English, Indonesian
+and Japanese** are rejected with an error. The Japanese model's repository has no model card
 and states no licence or training data; check with its author before
 redistributing it. To align another language, pass `--model-dir` pointing
 at any character-level CTC model exported to ONNX:
@@ -84,6 +94,23 @@ at any character-level CTC model exported to ONNX:
 - optional `preprocessor_config.json` (`do_normalize`, default `true`).
 
 With `--model-dir` the `--language` value is just recorded in the output.
+
+### Indonesian
+
+`--language id` (or `ind`, `indonesian`) works like English: a word is what stands
+between spaces, and it is aligned by its letters.
+
+- **Reduplication** is one word: `anak-anak` has one start and one end. The model
+  was trained without hyphens and ignores them. For a time for each half, write
+  `anak anak`. In `anak2` the `2` is skipped, so write the word out.
+- **Numbers and symbols** are not read out: `5` and `Rp` + digits come back
+  `unaligned` or aligned in part. Write `lima`, `lima ribu rupiah`.
+- **`q` and accented letters** are not in the model's vocabulary (`a`–`z` without
+  `q`). `Qur'an` is timed by its other letters, and `--quality-check` reports the
+  `q` as an unsupported character (verdict `incomplete`).
+
+There is no phone output for Indonesian; `--units token` gives letters. The digraphs
+`ng`, `ny`, `sy` and `kh` are two letters each.
 
 ### Japanese
 
@@ -288,6 +315,27 @@ Phones are compared where the dictionary and the annotator agree on the phone
 `ctc` words typically start about 50 ms late and end about 35 ms early, because the
 model emits its symbols in spikes.
 
+**Indonesian boundaries** (`ctc`; 918 words in 147 recordings of 50 speakers, all
+aligned). The reference is [VoxCommunis](https://huggingface.co/datasets/pacscilab/VoxCommunis):
+word boundaries in Common Voice 17 that the Montreal Forced Aligner set, **not a
+person**, so part of the difference is the reference's own error. These speakers were
+not used to choose the model. It was trained on an older Common Voice release; the 124
+recordings that are certainly newer give the same result (mean 57 and 59 ms).
+
+| | mean | median | ≤ 20 ms | ≤ 50 ms | ≤ 100 ms |
+|---|---|---|---|---|---|
+| word start | 58 ms | 53 ms | 5.0% | 40.8% | 93.2% |
+| word end | 60 ms | 38 ms | 29.1% | 66.0% | 83.3% |
+
+As in English, words typically start about 50 ms late and end about 35 ms early.
+
+The model was chosen among three on 510 recordings of 51 other speakers. A multilingual
+aligner, [Fairforth/align-20m-v2](https://huggingface.co/Fairforth/align-20m-v2)
+(27 MB), put word starts closer (median 32 ms instead of 53 ms) but recognised
+Indonesian too poorly for `--quality-check`: 60% of the matching transcripts were
+flagged, against 5.5% with the default. It can be used with `--model-dir` when only
+times are needed.
+
 **Mismatch detection.** One word per sentence was removed, added or replaced. The
 thresholds were chosen on 8 speakers (dev). These are the results on the other 8
 (64 matching and 192 edited transcripts), which were never used for tuning. They were
@@ -300,9 +348,20 @@ measured twice: a first run, before some bugs were fixed, gave an F1 of 94.3%.
 
 Found: 82.8% of removed, 93.8% of added and 96.9% of replaced words.
 
+The same thresholds, not tuned again, on the Indonesian recordings above (147 matching
+and 440 edited transcripts):
+
+| | precision | recall | F1 | matching transcripts flagged |
+|---|---|---|---|---|
+| `--quality-check` | 98.6% | 98.9% | 98.8% | 4.1% |
+| mean word `score` below 0.985 (best on the other speakers) | 78.3% | 91.6% | 84.4% | 76.2% |
+
+Found: 97.9% of removed, 99.3% of added and 99.3% of replaced words.
+
 **Not evaluated:** Japanese boundaries, morae and mismatch detection (no
 hand-labelled Japanese data was available; six recordings were only checked by
-hand), spontaneous, noisy, child or learner speech, and pronunciation assessment.
+hand), Indonesian against hand-set boundaries, spontaneous, noisy, child or learner
+speech, and pronunciation assessment.
 The training data of the PocketSphinx model is not documented, so it may include
 TIMIT. The thresholds were chosen for the default English model; with another
 `--model-dir`, check them on your own data.
@@ -316,7 +375,7 @@ TIMIT. The thresholds were chosen for the default English model; with another
   the `ctc` backend. A 6-minute recording took 23 s on one CPU core.
 - **Long audio.** Inference runs in 20 s windows (2 s of context each side), so
   memory stays flat: on CPU a 5-minute file aligned in ~18 s using ~1.3 GB
-  RSS. Each window sees only ±2 s of context rather than the whole file, so
+  RSS (Indonesian, whose model is larger: 56 s and 1.7 GB). Each window sees only ±2 s of context rather than the whole file, so
   results can differ slightly from a single pass (in a 2-minute test every word
   start was within one 20 ms frame of the single-pass result; not guaranteed
   for all audio or models). The limit is the

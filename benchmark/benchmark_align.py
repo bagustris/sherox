@@ -1,4 +1,4 @@
-"""Evaluate ``sherox.align`` against human annotations in TIMIT.
+"""Evaluate ``sherox.align`` against the word boundaries of TIMIT or VoxCommunis.
 
     # Free 160-utterance sample (16 speakers):
     curl -LO https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/corpora/timit.zip
@@ -13,11 +13,20 @@
 ``--quality-check`` notices.  Its speakers are split in two: thresholds may only
 be tuned on ``--split dev``.  Any directory with ``<speaker>/<utterance>.wav``
 (16 kHz), ``.wrd`` and ``.phn`` files works.
+
+Other languages: ``--common-voice`` reads Common Voice recordings with the word
+boundaries of VoxCommunis, which were set by the Montreal Forced Aligner and not
+by hand.  See ``benchmark/README.md`` for the download:
+
+    python benchmark/benchmark_align.py boundaries --common-voice cv-id --language id
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import random
+import re
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,10 +56,7 @@ class Utterance:
     wav: Path
     words: list[tuple[str, float, float]]
     phones: list[tuple[set[str], float, float]]
-
-    @property
-    def speaker(self) -> str:
-        return self.wav.parent.name
+    speaker: str
 
 
 def _read_labels(path: Path) -> list[tuple[str, float, float]]:
@@ -80,7 +86,7 @@ def fold_phones(rows: list[tuple[str, float, float]]) -> list[tuple[set[str], fl
 def load_corpus(root: Path) -> list[Utterance]:
     corpus = [
         Utterance(wav, _read_labels(wav.with_suffix(".wrd")),
-                  fold_phones(_read_labels(wav.with_suffix(".phn"))))
+                  fold_phones(_read_labels(wav.with_suffix(".phn"))), wav.parent.name)
         for wav in sorted(root.glob("*/*.wav"))
         if wav.with_suffix(".wrd").is_file() and wav.with_suffix(".phn").is_file()
     ]
@@ -89,14 +95,52 @@ def load_corpus(root: Path) -> list[Utterance]:
     return corpus
 
 
+def read_textgrid_words(path: Path) -> list[tuple[str, float, float]]:
+    """The non-empty intervals of the ``words`` tier of a (long format) TextGrid."""
+    tier = path.read_text(encoding="utf-8").split('name = "words"')[1].split('name = "')[0]
+    rows = re.findall(r'xmin = (\S+)\s+xmax = (\S+)\s+text = "(.*)"', tier)
+    return [(word, float(start), float(end)) for start, end, word in rows if word]
+
+
+def load_common_voice(root: Path, min_clip: int = 0, per_speaker: int = 5) -> list[Utterance]:
+    """Clips listed in ``root/test.tsv``, from ``clips/`` and ``textgrids/``.
+
+    Skips clips numbered below ``min_clip``, those with a word that the Montreal
+    Forced Aligner could not read, and all but the first few of each speaker.
+    """
+    corpus = []
+    clips = Counter()
+    with open(root / "test.tsv", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+            clip = root / "clips" / row["path"]
+            grid = root / "textgrids" / f"{clip.stem}.TextGrid"
+            if (int(clip.stem.split("_")[-1]) < min_clip or not grid.is_file()
+                    or clips[row["client_id"]] == per_speaker):
+                continue
+            words = read_textgrid_words(grid)
+            if words and not any(word.startswith("<") for word, _, _ in words):
+                clips[row["client_id"]] += 1
+                corpus.append(Utterance(clip, words, [], row["client_id"]))
+    if not corpus:
+        raise SystemExit(f"No clips with a TextGrid found in {root}")
+    return corpus
+
+
+def dev_speakers(speakers: set[str]) -> set[str]:
+    """Half of the speakers. Decisions may only be based on these."""
+    return set(sorted(speakers)[::2])
+
+
 # ── Workers ──────────────────────────────────────────────────────────────────
 
 _backend = None
+_language = "en"
 
 
-def _init_worker(name: str, model_dir: Optional[str]) -> None:
-    global _backend
-    _backend = get_backend(name, model_dir=model_dir, num_threads=1, language="en")
+def _init_worker(name: str, model_dir: Optional[str], language: str) -> None:
+    global _backend, _language
+    _language = language
+    _backend = get_backend(name, model_dir=model_dir, num_threads=1, language=language)
 
 
 def _boundary_errors(utt: Utterance) -> dict:
@@ -105,7 +149,7 @@ def _boundary_errors(utt: Utterance) -> dict:
     out = {"num_words": len(utt.words), "num_phones": len(utt.phones), "words": [], "phones": []}
     try:
         got = _backend.align_detailed(
-            load_audio(str(utt.wav)), _SR, [w for w, _, _ in utt.words], "en",
+            load_audio(str(utt.wav)), _SR, [w for w, _, _ in utt.words], _language,
             units="phone" if with_phones else None)
     except AlignmentError:
         return {**out, "failed": True}
@@ -121,17 +165,21 @@ def _boundary_errors(utt: Utterance) -> dict:
 
 
 def make_mismatches(utt: Utterance, vocabulary: list[str]) -> dict[str, list[str]]:
-    """The right transcript and one with a word removed, added and replaced."""
+    """The right transcript and one with a word removed, added and replaced.
+
+    Nothing is removed from a single word: an empty transcript cannot be aligned.
+    """
     rng = random.Random(f"{utt.speaker}/{utt.wav.stem}")
     words = [w for w, _, _ in utt.words]
     k = rng.randrange(len(words))
     other = rng.choice([w for w in vocabulary if w not in words])
-    return {
+    transcripts = {
         "match": words,
         "removed": words[:k] + words[k + 1:],
         "added": words[:k] + [other] + words[k:],
         "replaced": words[:k] + [other] + words[k + 1:],
     }
+    return {kind: words for kind, words in transcripts.items() if words}
 
 
 def _judge(job: tuple[Utterance, list[str]]) -> list[dict]:
@@ -143,7 +191,7 @@ def _judge(job: tuple[Utterance, list[str]]) -> list[dict]:
     for kind, words in make_mismatches(utt, vocabulary).items():
         row = {"kind": kind, "speaker": utt.speaker, "flagged": True, "score": 0.0}
         try:
-            got = _backend.align_detailed(audio, _SR, words, "en", diagnostics=True)
+            got = _backend.align_detailed(audio, _SR, words, _language, diagnostics=True)
             row["flagged"] = got.diagnostics.verdict == VERDICT_MISMATCH
             row["score"] = float(np.mean([w.score for w in got.words if w.score is not None]))
         except AlignmentError:          # a transcript that cannot fit was noticed, too
@@ -183,8 +231,7 @@ def best_threshold(truth: np.ndarray, scores: np.ndarray) -> float:
 
 
 def print_detection(rows: list[dict], split: str) -> None:
-    speakers = sorted({r["speaker"] for r in rows})
-    dev = set(speakers[::2])
+    dev = dev_speakers({r["speaker"] for r in rows})
     parts = {"dev": [r for r in rows if r["speaker"] in dev],
              "test": [r for r in rows if r["speaker"] not in dev]}
 
@@ -208,21 +255,33 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("task", choices=["boundaries", "mismatch"])
-    parser.add_argument("--timit", type=Path, required=True, metavar="DIR")
+    data = parser.add_mutually_exclusive_group(required=True)
+    data.add_argument("--timit", type=Path, metavar="DIR")
+    data.add_argument("--common-voice", type=Path, metavar="DIR",
+                      help="directory with test.tsv, clips/ and textgrids/")
+    parser.add_argument("--min-clip", type=int, default=0, metavar="N",
+                        help="Common Voice: skip clips with a lower number, e.g. those "
+                             "from before the model was trained")
+    parser.add_argument("--language", default="en")
     parser.add_argument("--backend", default="ctc")
     parser.add_argument("--model-dir", default=None, metavar="DIR")
-    parser.add_argument("--split", default="test", choices=["dev", "test"],
-                        help="speakers to report mismatch detection on (default: test)")
+    parser.add_argument("--split", default=None, choices=["dev", "test"],
+                        help="speakers to report on (default: everyone for boundaries, "
+                             "test for mismatch)")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
 
-    corpus = load_corpus(args.timit)
+    corpus = (load_corpus(args.timit) if args.timit
+              else load_common_voice(args.common_voice, args.min_clip))
     if args.model_dir is None:
-        get_backend(args.backend, language="en")        # download once, not in every worker
+        get_backend(args.backend, language=args.language)   # download once, not in every worker
     with ProcessPoolExecutor(
-        args.jobs, initializer=_init_worker, initargs=(args.backend, args.model_dir)
+        args.jobs, initializer=_init_worker, initargs=(args.backend, args.model_dir, args.language)
     ) as pool:
         if args.task == "boundaries":
+            if args.split:
+                dev = dev_speakers({u.speaker for u in corpus})
+                corpus = [u for u in corpus if (u.speaker in dev) == (args.split == "dev")]
             results = list(pool.map(_boundary_errors, corpus, chunksize=4))
             print(f"{len(corpus)} utterances, {len({u.speaker for u in corpus})} speakers, "
                   f"{sum('failed' in r for r in results)} not aligned at all")
@@ -236,7 +295,7 @@ def main() -> None:
             vocabulary = sorted({w for u in corpus for w, _, _ in u.words})
             jobs = [(u, vocabulary) for u in corpus]
             print_detection([row for rows in pool.map(_judge, jobs, chunksize=4) for row in rows],
-                            args.split)
+                            args.split or "test")
 
 
 if __name__ == "__main__":

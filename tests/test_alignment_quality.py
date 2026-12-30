@@ -7,7 +7,13 @@ import numpy as np
 import pytest
 
 import sherox.align as align_module
-from benchmark_align import best_threshold, detection_metrics, make_mismatches
+from benchmark_align import (
+    best_threshold,
+    detection_metrics,
+    dev_speakers,
+    load_common_voice,
+    make_mismatches,
+)
 from sherox import ConfigError
 from sherox.alignment import ctc, japanese, quality
 from sherox.alignment.quality import align_tokens
@@ -331,6 +337,37 @@ class TestBenchmark:
         assert out["match"] == ["a", "b", "c", "d"]
         assert [len(out[k]) for k in ("removed", "added", "replaced")] == [3, 5, 4]
         assert out["added"].count("x") == out["replaced"].count("x") == 1
+        utt.words = [("a", 0, 1)]
+        assert set(make_mismatches(utt, ["a", "x"])) == {"match", "added", "replaced"}
+
+    def test_common_voice_with_textgrids(self, tmp_path):
+        def grid(*rows):
+            tier = "".join(f'        intervals [1]:\n            xmin = {s} \n'
+                           f'            xmax = {e} \n            text = "{w}" \n'
+                           for w, s, e in rows)
+            return ('    item [1]:\n        name = "words" \n        xmin = 0 \n'
+                    f'        xmax = 9 \n{tier}'
+                    '    item [2]:\n        name = "phones" \n        intervals [1]:\n'
+                    '            xmin = 0 \n            xmax = 9 \n            text = "k" \n')
+
+        (tmp_path / "textgrids").mkdir()
+        rows = ["client_id\tpath\tsentence"]
+        for speaker, clip, first in [("a", 1, "old"), ("a", 7, "satu"), ("a", 8, "<unk>"),
+                                     ("a", 9, "dua"), ("a", 10, "tiga"), ("b", 11, "empat")]:
+            rows.append(f'{speaker}\tcv_{clip}.mp3\t"x')
+            (tmp_path / "textgrids" / f"cv_{clip}.TextGrid").write_text(
+                grid(("", 0, 0.5), (first, 0.5, 1.25), ("ini", 1.25, 2)))
+        rows.append("b\tcv_12.mp3\tno TextGrid")
+        (tmp_path / "test.tsv").write_text("\n".join(rows) + "\n")
+
+        corpus = load_common_voice(tmp_path, min_clip=5, per_speaker=2)
+        assert [(u.speaker, u.wav.name) for u in corpus] == [
+            ("a", "cv_7.mp3"), ("a", "cv_9.mp3"), ("b", "cv_11.mp3")]
+        assert corpus[0].words == [("satu", 0.5, 1.25), ("ini", 1.25, 2.0)]
+        assert corpus[0].phones == []
+
+    def test_dev_speakers_are_every_other_one(self):
+        assert dev_speakers({"d", "b", "a", "c"}) == {"a", "c"}
 
     def test_metrics(self):
         truth = np.array([True, True, True, False, False])

@@ -11,7 +11,7 @@ Tools for evaluating live-asr-sherpa models on accuracy, speed, and composite sc
 | [`benchmark_jvnv.py`](#benchmark_jvnvpy--japanese-jvnv-emotional-speech) | [JVNV v1](https://ss-takashi.sakura.ne.jp/corpus/jvnv/) (local) | Japanese | KER / CER |
 | [`benchmark_jsut.py`](#benchmark_jsutpy--japanese-jsut-basic5000) | [JSUT Basic5000](https://huggingface.co/datasets/japanese-asr/ja_asr.jsut_basic5000) (HuggingFace) | Japanese | KER / CER |
 | [`benchmark_jvs.py`](#benchmark_jvspy--japanese-jvs-corpus) | [JVS corpus](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus) (local) | Japanese | KER / CER |
-| [`benchmark_align.py`](#benchmark_alignpy--forced-alignment-timit) | [TIMIT sample](https://www.nltk.org/nltk_data/) (local) | English | Boundary error (ms), mismatch-detection F1 |
+| [`benchmark_align.py`](#benchmark_alignpy--forced-alignment-timit) | [TIMIT sample](https://www.nltk.org/nltk_data/), Common Voice + [VoxCommunis](https://huggingface.co/datasets/pacscilab/VoxCommunis) (local) | English, Indonesian | Boundary error (ms), mismatch-detection F1 |
 | [`bench_resample.py`](#bench_resamplepy--resampler-quality) | Synthetic signal | — | SNR / passband ripple |
 | [`update_asr_leaderboard_jp.py`](#updating-the-japanese-asr-leaderboard) | — | Japanese | Regenerates [`ASR_LEADERBOARD_JP.md`](ASR_LEADERBOARD_JP.md) |
 
@@ -454,6 +454,28 @@ python benchmark/benchmark_align.py mismatch --timit timit --split dev
 with a threshold on the mean word score. Tune thresholds only on `--split dev`; the
 default `test` speakers are held out. Results are in
 [`ALIGN_MODEL.md`](../ALIGN_MODEL.md#evaluation).
+
+We know of no free hand-labelled corpus for Indonesian. `--common-voice` compares with
+the word boundaries that the Montreal Forced Aligner set for VoxCommunis (both
+corpora are CC0; ~130 MB):
+
+```bash
+mkdir -p cv-id/clips cv-id/textgrids
+CV=https://huggingface.co/datasets/fsicoli/common_voice_17_0/resolve/8262c16bf297c87a9cd88c51997c4758ed7a8ba2
+VC=https://huggingface.co/datasets/pacscilab/VoxCommunis/resolve/61c2b91c0d176fcacd3c9aecb9c08da62bc8073b
+curl -L $CV/transcript/id/test.tsv -o cv-id/test.tsv
+curl -L $CV/audio/id/test/id_test_0.tar | tar x --strip-components=1 -C cv-id/clips
+curl -L $VC/textgrids/id_epi_textgrids17_acoustic17.zip -o textgrids.zip
+unzip -q textgrids.zip -d cv-id/textgrids
+
+ARGS="--common-voice cv-id --language id --min-clip 26000000"
+python benchmark/benchmark_align.py boundaries $ARGS --split test
+python benchmark/benchmark_align.py mismatch $ARGS
+```
+
+`--min-clip` skips older recordings, which the default model may have been trained on.
+Clips above 27,300,000 are certainly newer than the model. At most 5 recordings per
+speaker are used.
 
 ---
 

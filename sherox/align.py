@@ -10,6 +10,9 @@ Usage:
     # Print JSON to stdout instead of a file:
     sherox.align --wav audio.wav --transcript transcript.txt
 
+    # Indonesian (the model is downloaded on first use):
+    sherox.align --wav audio.wav --transcript t.txt --language id
+
     # Japanese: words are segmented and read with fugashi (pip install 'sherox[align-ja]'):
     sherox.align --wav audio.wav --transcript t.txt --language ja
 
@@ -87,7 +90,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--language", default="en", metavar="CODE",
-        help="Transcript language code (default models: en, ja)",
+        help="Transcript language code (default models: en, id, ja)",
     )
     parser.add_argument(
         "--pretokenized", action="store_true",

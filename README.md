@@ -435,7 +435,8 @@ Model paths must point to `.onnx` files. Relative names are also searched under 
 ### `sherox.align`
 
 Word-level forced alignment of an existing transcript to audio (no ASR).
-Requires the optional extra: `pip install 'sherox[align]'` (English) or
+Requires the optional extra: `pip install 'sherox[align]'` (English and, with
+`--language id`, Indonesian) or
 `pip install 'sherox[align-ja]'` (adds Japanese: `--language ja`).
 English phones need `pip install 'sherox[align-phone]'`.
 
@@ -447,7 +448,7 @@ sherox.align --wav audio.wav --transcript transcript.txt \
 ```
 --wav PATH               Audio file, mono (required)
 --transcript PATH        UTF-8 text file with the transcript (required)
---language CODE          Transcript language (default: en; default models: en, ja)
+--language CODE          Transcript language (default: en; default models: en, id, ja)
 --pretokenized           Japanese: transcript words are already space-separated
 --output PATH            Write JSON here (default: stdout)
 --backend {ctc,pocketsphinx}
