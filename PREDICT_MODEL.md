@@ -57,7 +57,7 @@ be used with `--features`.
 |---|---|
 | `type` | `["os"]` (openSMILE), nothing else and no combination |
 | `set` | `eGeMAPSv02`, `eGeMAPSv01a`, `GeMAPSv01a` or `ComParE_2016` |
-| `level` | `functionals` |
+| `level` | `functionals` or `Functionals` |
 | `sampling_rate` | The rate of the training audio. `null` (mixed or unknown) is refused. |
 | `extractor_versions.opensmile` | The installed openSMILE version. 2.4.2, 2.5.0, 2.5.1 and 2.6.0 count as the same, because they compute identical features. |
 | `granularity` | `one vector per file or segment`, or absent |
@@ -77,6 +77,8 @@ are errors.
 
 `--segments` takes a CSV with the column `file` and optionally `start` and `end`,
 and predicts once per row. Other columns are ignored with a warning.
+`sherox.segment --wav audio.wav --csv segments.csv` writes such a table. The column
+`file` may also be called `source_file`, as in tables written by `audiokit`.
 
 - Times are seconds (`1.25`) or pandas times as in Nkululeko's segmented CSV files
   (`0 days 00:00:01.250000`). An empty `start` is the beginning of the file, an
@@ -243,10 +245,11 @@ bundle/
 |-----|---------|
 | `bundle_version` | `2.x` is accepted. `1.x` is the native pickle bundle and is rejected. |
 | `task` | `classification` or `regression`. |
+| `target` | Name of the target, optional. A manifest with several names in `targets` is refused: export one model per target. |
 | `artifacts`, `checksums` | Relative paths inside the bundle, and the SHA-256 of each. Both are required for the graph and the feature schema and are checked before use. |
 | `classes` | Classification only: class ids (all integers or all strings) and labels, **in probability column order**. |
 | `onnx.input` | Name, `float32` or `float64`, and shape `[null, features]`. A batch size of `1` is also accepted. |
-| `onnx.outputs[]` | `role` is `label`, `probabilities`, `scores` or `value` (regression). `kind` is `tensor` or `zipmap` (a list of class-id-to-value maps; `probabilities` and `scores` only). `dtype` is the element or map value type. |
+| `onnx.outputs[]` | `role` is `label`, `probabilities`, `scores` or `value` (regression). `kind` is `tensor` or `zipmap` (a list of class-id-to-value maps; `probabilities` and `scores` only). `dtype` is the element or map value type. `shape` is optional and checked for a `tensor`: `[null, classes]` for `probabilities` and `scores`, `[null]` or `[null, 1]` for `label` and `value`. |
 | `target_divide_by` | Regression only, optional: the target was divided by this number for training. `sherox` multiplies the output by it, so predictions are on the original scale, and repeats the number in the JSON. `nkululeko.infer` and Nkululeko experiments report the divided value instead, so divide by it before comparing. Must be finite and not zero. |
 | `prediction` | How the prediction is derived. `label`: decode that output's class id. `argmax`: largest column of a `probabilities` or `scores` output. `value`: regression. Exporters should choose the rule the original model uses; for some models (e.g. SVC with probabilities) `label` and `argmax` can disagree. `argmax` over `scores` needs scores that are higher for more likely classes; skl2onnx breaks this for a two-class `SVC` without probabilities (the columns are sign-flipped), so use `label` there. |
 | `preprocessing.input_stage` | `raw`: pass features as extracted. `transformed`: the caller must already have applied the training-time preprocessing; `sherox.predict` warns. |
@@ -256,8 +259,8 @@ bundle/
 
 Unknown keys are ignored. Nkululeko also writes these, which `sherox` does not
 check or enforce: `labels`, `tolerance` (the numerical bound its exporter tested
-the graph against), `onnx.ir_version`, `onnx.exporter`, `onnx.outputs[].shape`
-and `artifacts.inference_config`. `features` describes how the features were
+the graph against), `onnx.ir_version`, `onnx.exporter` and
+`artifacts.inference_config`. `features` describes how the features were
 extracted. It is used only for [audio input](#audio-input), where unknown keys in
 it are an error.
 

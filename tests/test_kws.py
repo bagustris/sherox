@@ -5,11 +5,15 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch, mock_open
 
+import numpy as np
 import pytest
+import soundfile as sf
 
 import sherox.kws as kws_module
-from sherox import ConfigError, SherpaError
+from sherox import AudioError, ConfigError, SherpaError
 from sherox.config import KwsConfig
+
+from .test_utils import _make_archive
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +199,18 @@ class TestValidateModel:
             result = kws_module._validate_model("", tmp_path)
         assert result == target_dir
 
+    def test_first_run_has_no_models_directory(self, tmp_path):
+        """The download failed, because models/ was only created after it."""
+        archive = _make_archive(
+            tmp_path / "model.tar.bz2", f"{kws_module._MODEL_NAME}/tokens.txt")
+
+        def fake_download(url, dest):
+            dest.write_bytes(archive.read_bytes())
+
+        with patch.object(kws_module, "download_file", side_effect=fake_download):
+            result = kws_module._validate_model("", tmp_path / "new")
+        assert (result / "tokens.txt").is_file()
+
 
 # ---------------------------------------------------------------------------
 # _resolve_keywords
@@ -238,6 +254,51 @@ class TestResolveKeywords:
             assert "FROM STRING" in content
         finally:
             Path(path).unlink(missing_ok=True)
+
+    def _resolved(self, model_dir, **cfg):
+        """Content of the resolved file, for a model with a BPE vocabulary."""
+        (model_dir / "bpe.model").touch()
+        spm = MagicMock()
+        spm.SentencePieceProcessor.return_value.encode.side_effect = (
+            lambda text, out_type: ["▁" + word for word in text.split()])
+        with patch.dict("sys.modules", {"sentencepiece": spm}):
+            path = Path(kws_module._resolve_keywords(KwsConfig(**cfg), model_dir))
+        content = path.read_text(encoding="utf-8")
+        path.unlink()
+        return content
+
+    def test_plain_keywords_file_is_encoded(self, tmp_path):
+        """sherpa-onnx ended the process when it got the words themselves."""
+        kw_file = tmp_path / "kws.txt"
+        kw_file.write_text("\ufefflight up\n\n▁HE Y :2.0\nhi there :1.5 #0.3 @HI\n", encoding="utf-8")
+        assert self._resolved(tmp_path, keywords_file=str(kw_file)) == (
+            "▁LIGHT ▁UP\n▁HE Y :2.0\n▁HI ▁THERE :1.5 #0.3 @HI\n")
+        assert kw_file.exists()
+
+    def test_keywords_and_file_are_encoded_alike(self, tmp_path):
+        assert self._resolved(tmp_path, keywords_str="light up :1.5, hey") == (
+            "▁LIGHT ▁UP :1.5\n▁HEY\n")
+
+    def test_missing_sentencepiece_has_an_install_hint(self, tmp_path):
+        (tmp_path / "bpe.model").touch()
+        with patch.dict("sys.modules", {"sentencepiece": None}):
+            with pytest.raises(SherpaError, match=r"sherox\[kws\]"):
+                kws_module._resolve_keywords(KwsConfig(keywords_str="hey"), tmp_path)
+
+    def test_tokenised_file_needs_no_sentencepiece(self, tmp_path):
+        (tmp_path / "bpe.model").touch()
+        kw_file = tmp_path / "kws.txt"
+        kw_file.write_text("▁HE Y ▁S I RI\n", encoding="utf-8")
+        with patch.dict("sys.modules", {"sentencepiece": None}):
+            assert kws_module._resolve_keywords(
+                KwsConfig(keywords_file=str(kw_file)), tmp_path) == str(kw_file)
+
+    @pytest.mark.parametrize("content, message", [(b"\n \n", "empty"), (b"\xff\xfe", "Cannot read")])
+    def test_unusable_keywords_file(self, tmp_path, content, message):
+        (tmp_path / "kws.txt").write_bytes(content)
+        with pytest.raises(SherpaError, match=message):
+            kws_module._resolve_keywords(
+                KwsConfig(keywords_file=str(tmp_path / "kws.txt")), tmp_path)
 
     def test_empty_keywords_str_exits(self, tmp_path):
         cfg = KwsConfig(keywords_str="  ,  , ")  # only whitespace/commas
@@ -374,3 +435,75 @@ class TestMain:
 
         for p in created_paths:
             assert not Path(p).exists(), f"Temp file was not cleaned up: {p}"
+
+
+    def test_main_keeps_the_users_keywords_file(self, tmp_path, monkeypatch):
+        """However its path is written: only a temporary file may be deleted."""
+        monkeypatch.chdir(tmp_path)
+        Path("model").mkdir()
+        Path("kws.txt").write_text("hey sherpa\n")
+        with patch("sys.argv", ["sherox.kws", "--mic", "--keywords-file", ".//kws.txt",
+                                "--model-dir", "model"]), \
+                patch.object(kws_module, "_build_spotter"), \
+                patch.object(kws_module, "run_mic"):
+            kws_module.main()
+        assert Path("kws.txt").exists()
+
+
+def test_run_mic_uses_the_shared_resampler(capsys):
+    """Taking every third sample turned sounds above 8 kHz into noise."""
+    hiss = np.sin(np.arange(4800) * 2 * np.pi * 12000 / 48000).astype(np.float32)
+
+    def mic(capture_rate, chunk_size):
+        yield from [hiss] * 10
+        raise KeyboardInterrupt
+
+    spotter = MagicMock()
+    spotter.is_ready.return_value = False
+    spotter.keyword_spotter.get_result.return_value = MagicMock(keyword="LIGHT UP")
+    with patch.object(kws_module, "mic_stream", mic):
+        kws_module.run_mic(spotter, KwsConfig(capture_rate=48000))
+    fed = [c.args for c in spotter.create_stream.return_value.accept_waveform.call_args_list]
+    assert {rate for rate, _ in fed} == {16000}
+    samples = np.concatenate([chunk for _, chunk in fed])
+    assert len(samples) > 15000
+    assert np.abs(samples[1000:]).max() < 0.01
+    assert "keyword: LIGHT UP" in capsys.readouterr().out
+
+
+def test_run_wav_feeds_silence_after_the_last_word(tmp_path, capsys):
+    """A keyword at the very end of a file was not reported."""
+    sf.write(tmp_path / "a.wav", np.full(24000, 0.5, np.float32), 16000)
+    spotter = MagicMock()
+    stream = spotter.create_stream.return_value
+    spotter.is_ready.return_value = False
+    spotter.keyword_spotter.get_result.side_effect = lambda s: MagicMock(
+        keyword="LIGHT UP" if stream.input_finished.called else "")
+    kws_module.run_wav(spotter, KwsConfig(wav=str(tmp_path / "a.wav")))
+    samples = np.concatenate([c.args[1] for c in stream.accept_waveform.call_args_list])
+    assert len(samples) >= 24000 + 0.5 * 16000 and not samples[24000:].any()
+    stream.input_finished.assert_called_once()
+    assert "[00:00:01] keyword: LIGHT UP" in capsys.readouterr().out      # not after the end
+
+
+def test_run_wav_mixes_and_resamples(tmp_path, capsys):
+    """Only the first channel was used, so a keyword on the second one was not heard."""
+    voice = np.sin(np.arange(44100) * 0.05)
+    sf.write(tmp_path / "a.wav", np.column_stack([np.zeros_like(voice), voice]), 44100)
+    spotter = MagicMock()
+    spotter.is_ready.return_value = False
+    spotter.keyword_spotter.get_result.return_value = MagicMock(keyword="")
+    kws_module.run_wav(spotter, KwsConfig(wav=str(tmp_path / "a.wav")))
+    fed = [c.args for c in spotter.create_stream.return_value.accept_waveform.call_args_list]
+    assert {rate for rate, _ in fed} == {16000}
+    samples = np.concatenate([chunk for _, chunk in fed])
+    assert np.abs(samples[16000:]).max() < 0.01                   # one second, then silence
+    assert np.abs(samples).max() > 0.4
+    assert "2 channels" in capsys.readouterr().out
+
+
+def test_run_wav_reports_an_unreadable_file(tmp_path, capsys):
+    (tmp_path / "a.wav").write_text("not audio")
+    with pytest.raises(AudioError):
+        kws_module.run_wav(MagicMock(), KwsConfig(wav=str(tmp_path / "a.wav")))
+    assert "Cannot read audio file" in capsys.readouterr().err

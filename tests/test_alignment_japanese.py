@@ -18,7 +18,8 @@ HIRAGANA_VOCAB = {"[PAD]": 0, "|": 1, "わ": 2, "た": 3, "し": 4, "は": 5, "�
 
 
 def _tok(surface, pos, kana=None):
-    return SimpleNamespace(surface=surface, feature=SimpleNamespace(pos1=pos, kana=kana))
+    return SimpleNamespace(surface=surface,
+                           feature=SimpleNamespace(pos1=pos, pos2=None, kana=kana))
 
 
 @pytest.fixture
@@ -74,6 +75,46 @@ class TestWithoutDictionary:
 
     def test_other_counters_are_not_dates(self):
         assert japanese._date_reading("3", "", "人") is None
+
+    @pytest.mark.parametrize("number, n", [
+        ("4", 4), ("04", 4), ("四", 4), ("十", 10), ("十四", 14), ("二十", 20), ("五十九", 59),
+        ("〇", 0), ("100", None), ("1.5", None), ("二〇二四", None), ("百四", None), ("何", None),
+    ])
+    def test_small_number(self, number, n):
+        assert japanese._small_number(number) == n
+
+    # 0 to 10, 14 and 20 with each counter whose sound changes
+    @pytest.mark.parametrize("counter, kana", [
+        ("時", "れいじ いちじ にじ さんじ よじ ごじ ろくじ しちじ はちじ くじ じゅうじ "
+              "じゅうよじ にじゅうじ"),
+        ("人", "ぜろにん ひとり ふたり さんにん よにん ごにん ろくにん しちにん はちにん "
+              "きゅうにん じゅうにん じゅうよにん にじゅうにん"),
+        ("年", "ぜろねん いちねん にねん さんねん よねん ごねん ろくねん ななねん はちねん "
+              "きゅうねん じゅうねん じゅうよねん にじゅうねん"),
+        ("分", "ぜろふん いっぷん にふん さんぷん よんぷん ごふん ろっぷん ななふん はっぷん "
+              "きゅうふん じゅっぷん じゅうよんぷん にじゅっぷん"),
+        ("本", "ぜろほん いっぽん にほん さんぼん よんほん ごほん ろっぽん ななほん はっぽん "
+              "きゅうほん じゅっぽん じゅうよんほん にじゅっぽん"),
+        ("杯", "ぜろはい いっぱい にはい さんばい よんはい ごはい ろっぱい ななはい はっぱい "
+              "きゅうはい じゅっぱい じゅうよんはい にじゅっぱい"),
+        ("匹", "ぜろひき いっぴき にひき さんびき よんひき ごひき ろっぴき ななひき はっぴき "
+              "きゅうひき じゅっぴき じゅうよんひき にじゅっぴき"),
+        ("個", "ぜろこ いっこ にこ さんこ よんこ ごこ ろっこ ななこ はっこ きゅうこ じゅっこ "
+              "じゅうよんこ にじゅっこ"),
+        ("階", "ぜろかい いっかい にかい さんがい よんかい ごかい ろっかい ななかい はっかい "
+              "きゅうかい じゅっかい じゅうよんかい にじゅっかい"),
+        ("歳", "ぜろさい いっさい にさい さんさい よんさい ごさい ろくさい ななさい はっさい "
+              "きゅうさい じゅっさい じゅうよんさい はたち"),
+    ])
+    def test_counter_reading(self, counter, kana):
+        numbers = [*range(11), 14, 20]
+        assert ["".join(japanese._counter_reading(str(n), "", counter))
+                for n in numbers] == kana.split()
+
+    def test_things_are_counted_up_to_nine(self):
+        assert ["".join(japanese._counter_reading(str(n), "", "つ")) for n in range(1, 10)] == [
+            "ひとつ", "ふたつ", "みっつ", "よっつ", "いつつ", "むっつ", "ななつ", "やっつ", "ここのつ"]
+        assert japanese._counter_reading("10", "じゅう", "つ") is None
 
     @pytest.mark.parametrize("text, joined", [
         ("私は学\n校へ", "私は学校へ"), ("学\n　 校", "学校"), ("「はい」\nと", "「はい」と"),
@@ -152,6 +193,23 @@ class TestRealDictionary:
         # Dates
         ("12月15日", "じゅうにがつじゅうごにち"), ("4月1日", "しがつついたち"),
         ("四月", "しがつ"), ("20日", "はつか"), ("2日目", "ふつかめ"), ("3ヶ月", "さんかげつ"),
+        ("四日", "よっか"), ("七日", "なのか"), ("四月一日", "しがつついたち"),
+        ("十二月二十四日", "じゅうにがつにじゅうよっか"), ("17日", "じゅうしちにち"),
+        ("一昨日", "おととい"), ("数日", "すうじつ"),
+        # Counters
+        ("4時", "よじ"), ("9時", "くじ"), ("7時", "しちじ"), ("四時半", "よじはん"), ("09時05分", "くじごふん"),
+        ("4人", "よにん"), ("1人", "ひとり"), ("二人", "ふたり"), ("4人前", "よにんまえ"),
+        ("1つ", "ひとつ"), ("四つ", "よっつ"), ("八つ", "やっつ"), ("六つの", "むっつの"),
+        ("10分", "じゅっぷん"), ("十分後", "じゅっぷんご"), ("1本", "いっぽん"), ("三本", "さんぼん"),
+        ("二本", "にほん"), ("６個", "ろっこ"), ("三階", "さんがい"), ("二十四時間", "にじゅうよじかん"),
+        ("2024年度", "にせんにじゅうよねんど"), ("二十歳", "はたち"), ("20歳代", "にじゅっさいだい"),
+        # … after large numbers, of which only the last part changes
+        ("百四人", "ひゃくよにん"), ("二千四年", "にせんよねん"), ("1万本", "いちまんぼん"),
+        ("100個", "ひゃっこ"), ("何本", "なんぼん"), ("何十分", "なんじゅっぷん"),
+        # … and what is not a counter, or does not change
+        ("十分に", "じゅうぶんに"), ("3分の1", "さんぶんのいち"), ("10分で", "じゅっぷんで"),
+        ("90分の映画", "きゅうじゅっぷんのえいが"), ("１０分の３", "じゅうぶんのさん"), ("2.4時間", "にてんよんじかん"),
+        ("2.4人", "にてんよんにん"), ("四回", "よんかい"), ("日本", "にっぽん"), ("一人前", "いちにんまえ"),
         # Numbers
         ("3.14です", "さんてんいちよんです"), ("３．１４", "さんてんいちよん"),
         ("3,000,000,000円", "さんじゅうおくえん"),
@@ -168,6 +226,12 @@ class TestRealDictionary:
     def test_date_and_unit_in_separate_words(self, real_dictionary):
         assert japanese.readings(["3", "日間"]) == ["みっ", "かかん"]
         assert japanese.readings(["第2", "日曜"]) == ["だいに", "にちよう"]
+        assert japanese.readings(["4", "時に", "十四", "日間", "三", "本"]) == [
+            "よ", "じに", "じゅうよっ", "かかん", "さん", "ぼん"]
+
+    def test_text_after_a_second_decimal_number(self, real_dictionary):
+        assert japanese.readings(["3.14は", "2.5です。", "4人で"]) == [
+            "さんてんいちよんは", "にてんごです。", "よにんで"]
 
     def test_keep_katakana_still_reads_kanji(self, real_dictionary):
         assert japanese.readings(["学校で", "ラーメンを"], keep_katakana=True) == [

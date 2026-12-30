@@ -23,6 +23,24 @@ def test_cache_root_falls_back_to_xdg_cache_home(tmp_path, monkeypatch):
     assert model_cache.cache_root() == tmp_path / "xdg" / "sherox" / "models"
 
 
+@pytest.mark.parametrize("variable", ["SHEROX_CACHE_DIR", "XDG_CACHE_HOME"])
+def test_relative_cache_dir_gives_a_working_link(tmp_path, monkeypatch, variable):
+    """The link was broken: its relative target counted from the models folder."""
+    monkeypatch.delenv("SHEROX_CACHE_DIR")
+    monkeypatch.setenv(variable, "cache")
+    monkeypatch.chdir(tmp_path)
+    project_dir = _make_dir(tmp_path / "proj" / "models" / "foo")
+    model_cache.migrate(project_dir, "asr")
+    assert project_dir.is_symlink()
+    assert (project_dir / "f.txt").read_text() == "hi"
+
+
+def test_cache_root_expands_the_home_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHEROX_CACHE_DIR", "~/models")
+    assert model_cache.cache_root() == tmp_path / "models"
+
+
 def test_cache_key_includes_model_type(tmp_path):
     project_dir = tmp_path / "models" / "current"
     assert model_cache._cache_key(project_dir, "nemo_ctc") == "nemo_ctc__current"
@@ -143,21 +161,64 @@ def test_migrate_clears_stale_file_occupying_cache_slot(tmp_path, monkeypatch):
     assert (project_dir / "f.txt").read_text() == "real-model"
 
 
+def _put_on_another_filesystem(directory, monkeypatch):
+    rename = Path.rename
+
+    def _rename(self, target):
+        if self == directory:
+            raise OSError(errno.EXDEV, "cross-device link")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", _rename)
+
+
 def test_migrate_falls_back_to_copy_on_cross_device_rename(tmp_path, monkeypatch):
     monkeypatch.setenv("SHEROX_CACHE_DIR", str(tmp_path / "cache"))
     project_dir = _make_dir(tmp_path / "proj" / "models" / "foo")
 
-    def _raise_exdev(self, target):
-        raise OSError(errno.EXDEV, "cross-device link")
-
-    monkeypatch.setattr(Path, "rename", _raise_exdev)
+    _put_on_another_filesystem(project_dir, monkeypatch)
 
     model_cache.migrate(project_dir, "asr")
 
     assert project_dir.is_symlink()
     cached = tmp_path / "cache" / "asr__foo"
-    assert cached.is_dir()
+    assert list(cached.parent.iterdir()) == [cached]
     assert (project_dir / "f.txt").read_text() == "hi"
+
+
+def test_interrupted_cross_device_copy_leaves_no_cache_entry(tmp_path, monkeypatch):
+    """Every project would link to the half-copied model."""
+    monkeypatch.setenv("SHEROX_CACHE_DIR", str(tmp_path / "cache"))
+    project_dir = _make_dir(tmp_path / "proj" / "models" / "foo")
+    _put_on_another_filesystem(project_dir, monkeypatch)
+
+    def _copy_half(src, dst):
+        _make_dir(dst)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(model_cache.shutil, "copytree", _copy_half)
+    with pytest.raises(KeyboardInterrupt):
+        model_cache.migrate(project_dir, "asr")
+
+    assert list((tmp_path / "cache").iterdir()) == []
+    assert (project_dir / "f.txt").read_text() == "hi"
+
+
+def test_cross_device_copy_accepts_a_concurrent_winner(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHEROX_CACHE_DIR", str(tmp_path / "cache"))
+    project_dir = _make_dir(tmp_path / "proj" / "models" / "foo")
+    cached = tmp_path / "cache" / "asr__foo"
+    _put_on_another_filesystem(project_dir, monkeypatch)
+    copytree = model_cache.shutil.copytree
+
+    def _copy_while_another_finishes(src, dst):
+        _make_dir(cached, content="other")
+        return copytree(src, dst)
+
+    monkeypatch.setattr(model_cache.shutil, "copytree", _copy_while_another_finishes)
+    model_cache.migrate(project_dir, "asr")
+    assert (project_dir / "f.txt").read_text() == "other"
+    assert list(cached.parent.iterdir()) == [cached]
 
 
 def test_migrate_reraises_non_exdev_oserror(tmp_path, monkeypatch):

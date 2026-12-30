@@ -163,19 +163,19 @@ _ASR_MODELS: list[tuple[str, str, str, str, str]] = [
 _TTS_MODELS: list[tuple[str, str, str, str, str]] = [
     ("eng (vits-piper-en_US-amy-medium)",   "en",  "offline", "~50 MB",  "Piper VITS English US (Amy)"),
     ("eng-kitten (kitten-nano-en-v0_8-int8)", "en", "offline", "~25 MB", "Kitten TTS Nano v0.8, quantized, 8 speakers"),
-    ("deu (vits-piper-de_DE-thorsten-medium)", "de", "offline", "~50 MB", "Piper VITS German (Thorsten)"),
-    ("fra (vits-piper-fr_FR-upmc-medium)",   "fr",  "offline", "~50 MB",  "Piper VITS French (UPMC)"),
-    ("spa (vits-piper-es_ES-mls_10246-medium)", "es", "offline", "~50 MB", "Piper VITS Spanish (MLS)"),
-    ("ind (vits-piper-id_ID-news_tts-medium)", "id", "offline", "~50 MB", "Piper VITS Indonesian"),
+    ("deu (vits-piper-de_DE-thorsten-medium)", "de", "offline", "~50 MB", "Piper VITS German (no sound with sherpa-onnx 2.0; use deu-supertonic)"),
+    ("fra (vits-piper-fr_FR-upmc-medium)",   "fr",  "offline", "~50 MB",  "Piper VITS French (no sound with sherpa-onnx 2.0; use fra-supertonic)"),
+    ("spa (vits-piper-es_ES-mls_10246-medium)", "es", "offline", "~50 MB", "Piper VITS Spanish (no sound with sherpa-onnx 2.0; use spa-supertonic)"),
+    ("ind (vits-piper-id_ID-news_tts-medium)", "id", "offline", "~50 MB", "Piper VITS Indonesian (no sound with sherpa-onnx 2.0; use ind-supertonic)"),
     ("zho (vits-icefall-zh-aishell3)", "zh", "offline", "~50 MB", "VITS Mandarin Chinese (AiShell3, 174 speakers)"),
-    ("jpn (vits-piper-ja_JA-nakamura-medium)", "ja", "offline", "~50 MB", "Piper VITS Japanese (Nakamura)"),
+    ("jpn (ja_JP-tsukuyomi-chan-medium)", "ja", "offline", "~40 MB", "Piper Plus Japanese (Tsukuyomi; needs sherox[tts-ja])"),
     (
         "supertonic-3 (shared model)",
         "ko, ar, bg, cs, da, el, et, fi, hi, hr, hu, it, lt, lv, nl, "
-        "pl, pt, ro, ru, sk, sl, sv, tr, uk, vi, id",
+        "pl, pt, ro, ru, sk, sl, sv, tr, uk, vi, en, de, fr, es, id, ja",
         "offline",
         "~120 MB",
-        "Supertonic-3 multilingual TTS, 25 languages + alt Indonesian, 10 speakers each",
+        "Supertonic-3 multilingual TTS, 25 languages, and en, de, fr, es, id, ja as <code>-supertonic, 10 speakers each",
     ),
 ]
 

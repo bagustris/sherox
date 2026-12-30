@@ -49,8 +49,9 @@ from pathlib import Path
 
 import numpy as np
 
+from .audio import load_audio
 from .config import WakeConfig
-from .utils import _info, _error, run_cli as _run_cli
+from .utils import _info, _error, print_errors, run_cli as _run_cli
 
 
 # ── Lazy imports ──────────────────────────────────────────────────────────────
@@ -125,14 +126,6 @@ def _load_model(model_paths: list[str]):
         _error(f"Failed to load wake-word model(s) {joined}: {detail}")
 
 
-def _require_soundfile():
-    try:
-        import soundfile as sf  # noqa: PLC0415
-        return sf
-    except ImportError:
-        _error("soundfile is not installed. Run: uv pip install soundfile")
-
-
 # ── Runtime loops ─────────────────────────────────────────────────────────────
 
 _SAMPLE_RATE = 16000
@@ -178,26 +171,8 @@ def run_mic(model, cfg: WakeConfig) -> None:
 
 def run_wav(model, cfg: WakeConfig) -> None:
     """Feed a WAV file through *model* and print wake-word hits."""
-    sf = _require_soundfile()
-
-    audio, file_sr = sf.read(cfg.wav, dtype="float32", always_2d=False)
-    if audio.ndim == 2:
-        audio = audio[:, 0]
-    if len(audio) == 0:
-        _info("No wake-word detected.")
-        return
-    if file_sr <= 0:
-        _error(f"Invalid WAV sample rate: {file_sr}")
-
-    # livekit-wakeword expects 16 kHz
-    if file_sr != _SAMPLE_RATE:
-        ratio = _SAMPLE_RATE / file_sr
-        new_len = max(1, int(round(len(audio) * ratio)))
-        audio = np.interp(
-            np.linspace(0, len(audio) - 1, new_len),
-            np.arange(len(audio)),
-            audio,
-        ).astype(np.float32)
+    with print_errors():
+        audio = load_audio(cfg.wav, _SAMPLE_RATE, info=_info)
 
     chunk_samples = int(_SAMPLE_RATE * cfg.chunk_size)
     offset = 0

@@ -15,7 +15,7 @@ Usage:
     sherox.asr --mic --offline --model-type nemo_transducer --model-dir models/parakeet-tdt-0.6b-v2-int8
 
     # Whisper (offline):
-    sherox.asr --mic --offline --model-type whisper --language en
+    sherox.asr --mic --offline --model-type whisper --model-dir models/sherpa-onnx-whisper-turbo
 
     # SenseVoice (offline):
     sherox.asr --mic --offline --model-type sense_voice
@@ -95,14 +95,13 @@ Usage:
 """
 
 import argparse
+import os
+from collections import Counter
 from contextlib import contextmanager, nullcontext
-import shutil
-import sys
 import tarfile
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 from rich.console import Console
 from rich.markup import escape
@@ -115,16 +114,22 @@ from .asr_engine import (
     build_punctuation,
     build_recognizer,
     build_vad,
+    check_vad_rate,
     warmup_offline_recognizer,
 )
-from .utils import download_file as _download_file
+from .utils import download_file, extract_archive, print_errors
 from .utils import run_cli as _run_cli
-from .utils import safe_tar_members as _safe_tar_members
-from .audio import denoise_gen, mic_stream, pipe_stream, read_wav, wav_duration
+from .audio import (
+    denoise_gen,
+    mic_stream,
+    pipe_stream,
+    probe_audio,
+    read_wav,
+    resample_stream,
+    wav_duration,
+)
 from .config import Config
 from .streaming import run_offline_vad_streaming, run_streaming, write_srt, write_vtt, write_txt
-
-sf = SimpleNamespace(SoundFile=None)
 
 _console = Console()
 _err_console = Console(stderr=True)
@@ -138,24 +143,13 @@ def _info(msg: str) -> None:
     dest.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
 
+def _download_file(url: str, dest: Path) -> None:
+    download_file(url, dest, to_stderr=_json_mode)
+
+
 def _error(msg: str) -> None:
     _err_console.print(f"[bold red]\\[error][/bold red] {escape(msg)}")
     raise ConfigError(msg)
-
-
-def _require_soundfile():
-    global sf
-    if getattr(sf, "SoundFile", None) is not None:
-        return sf
-    try:
-        import soundfile as _soundfile  # noqa: PLC0415
-    except ImportError:  # pragma: no cover - depends on environment
-        _error(
-            "soundfile is required for reading audio files. "
-            "Install it with: pip install soundfile"
-        )
-    sf = _soundfile
-    return sf
 
 
 def _validate_runtime_args(args: argparse.Namespace) -> None:
@@ -267,7 +261,10 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=16000,
         metavar="HZ",
-        help="Microphone capture sample rate (Hz). Use 48000 for better device compatibility; sherpa-onnx resamples internally.",
+        help=(
+            "Sample rate (Hz) of the microphone or --pipe input; it is resampled to "
+            "--sample-rate. Use 48000 for better microphone compatibility."
+        ),
     )
     parser.add_argument(
         "--vad-model",
@@ -400,7 +397,7 @@ def parse_args() -> argparse.Namespace:
             "Requires --offline and --model-type whisper "
             "(multilingual Whisper only; not supported by English-only *.en models). "
             "Example: sherox.asr --wav speech.wav --offline --model-type whisper "
-            "--language zh --translate"
+            "--model-dir models/sherpa-onnx-whisper-large-v3 --language zh --translate"
         ),
     )
     parser.add_argument(
@@ -434,7 +431,8 @@ def parse_args() -> argparse.Namespace:
         metavar="DIR",
         help=(
             "Output directory for transcription (one file per WAV in batch mode, "
-            "or one auto-named file per --mic session; format from --output-format)"
+            "or one auto-named file per --mic session; format from --output-format). "
+            "WAVs with the same file name also get their folder's name: spk1_a.txt"
         ),
     )
     parser.add_argument(
@@ -668,20 +666,24 @@ _GERMAN_NEMO_TARGET = "nemo-de-int8"
 
 _LANGUAGE_ALIASES = {
     "eng": "en",
+    "english": "en",
     "jpn": "ja",
     "jp": "ja",
+    "japanese": "ja",
     "cmn": "zh",
     "zho": "zh",
-    "zh-cn": "zh",
-    "zh-tw": "zh",
     "ind": "id",
     "deu": "de",
     "ger": "de",
     "deutsch": "de",
     "german": "de",
-    "de-de": "de",
-    "de-at": "de",
-    "de-ch": "de",
+}
+
+# Short --model-type names for the ReazonSpeech models.
+_MODEL_TYPE_ALIASES = {
+    "ja": "reazonspeech-ja",
+    "ja-en": "reazonspeech-ja-en",
+    "ja-en-mls-5k": "reazonspeech-ja-en-mls-5k",
 }
 
 _ASR_LANGUAGE_DEFAULTS = {
@@ -695,6 +697,25 @@ _ASR_LANGUAGE_DEFAULTS = {
     "vi": ("multilingual_streaming", _MULTILINGUAL_STREAMING_TARGET),
     # de is handled explicitly in _resolve_default_model (online vs offline differ)
 }
+
+# Default model directory of the --model-type values that name one model, whatever the language.
+_TYPE_DEFAULTS = {
+    "parakeet-ctc-ja": _PARAKEET_CTC_JA_INT8_TARGET,
+    "haas-ja": _HAAS_JA_TARGET,
+    "reazonspeech-ja": _REAZON_JA_TARGET,
+    "reazonspeech-ja-en": _REAZON_JA_EN_TARGET,
+    "reazonspeech-ja-en-mls-5k": _REAZON_JA_EN_MLS_TARGET,
+    "cohere_transcribe": _COHERE_TRANSCRIBE_TARGET,
+    "multilingual_streaming": _MULTILINGUAL_STREAMING_TARGET,
+    "sense_voice": _SENSE_VOICE_TARGET,
+}
+_NEMO_CTC_DEFAULTS = {
+    "en": _NEMO_CTC_EN_MEDIUM_TARGET,
+    "de": _GERMAN_NEMO_TARGET,
+    "ja": _PARAKEET_CTC_JA_INT8_TARGET,
+}
+# --model-type values that the English streaming zipformer can be loaded with.
+_EN_STREAMING_TYPES = {"", "transducer", "zipformer2"}
 
 _VAD_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
@@ -839,10 +860,15 @@ def _download_model(model_dir: str, model_type: str) -> None:
             url = _PARAKEET_FP16_URL
             archive_name = _PARAKEET_FP16_ARCHIVE
             extracted_name = _PARAKEET_FP16_EXTRACTED
-    else:
+    elif model_type in _EN_STREAMING_TYPES or model_dir.name == _MODEL_TARGET:
         url = _MODEL_URL
         archive_name = _MODEL_ARCHIVE
         extracted_name = _MODEL_EXTRACTED
+    else:
+        _error(
+            f"Model directory not found: {model_dir}. "
+            f"There is no automatic download for '{model_type}' models; see ASR_MODEL.md."
+        )
 
     # Download into models/ alongside the target directory
     models_dir = model_dir.parent
@@ -862,36 +888,14 @@ def _download_model(model_dir: str, model_type: str) -> None:
                     _tf.getmembers()
                 _info(f"Archive already present: {archive.name}")
             except Exception:  # noqa: BLE001
-                _info("Existing archive is incomplete — resuming download…")
+                _info("Existing archive is incomplete — downloading it again…")
                 _download_file(url, archive)
         else:
             _download_file(url, archive)
 
         _info("Extracting…")
-        # Extract into a staging dir and publish with one rename, so model_dir never
-        # exists half-written (ensure_model() accepts any existing directory) and an
-        # interrupted extraction leaves nothing behind to be mistaken for a model.
-        staging = models_dir / f".{archive_name}.extract"
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir()
-        try:
-            try:
-                with tarfile.open(archive, "r:bz2") as tf:
-                    if sys.version_info >= (3, 12):
-                        tf.extractall(staging, filter="data")
-                    else:  # pragma: no cover
-                        tf.extractall(staging, members=_safe_tar_members(tf, staging))
-            except Exception as exc:  # noqa: BLE001
-                _error(f"Extraction failed: {exc}")
-
-            extracted = staging / extracted_name
-            if not extracted.is_dir():
-                _error(f"Expected extracted directory '{extracted_name}' not found.")
-
-            extracted.rename(model_dir)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-        archive.unlink(missing_ok=True)
+        # Publishes model_dir with one rename: ensure_model() accepts any existing directory.
+        extract_archive(archive, extracted_name, model_dir)
         _info(f"Model saved to '{model_dir}'.\n")
 
 
@@ -912,49 +916,49 @@ def ensure_model(model_dir: str, model_type: str) -> None:
 
 
 def _normalize_language(language: str) -> str:
-    normalized = language.lower().replace("_", "-")
+    """Return the two-letter code that the models use: "EN_us" → "en", "german" → "de"."""
+    normalized = language.strip().lower().replace("_", "-").split("-")[0]
     return _LANGUAGE_ALIASES.get(normalized, normalized)
 
 
 def _resolve_default_model(language: str, model_type: str, offline: bool) -> tuple[str, str]:
-    """Return (model_type, model_dir_name) for omitted --model-dir."""
-    if model_type == "parakeet-ctc-ja":
-        return model_type, _PARAKEET_CTC_JA_INT8_TARGET
-    if model_type == "haas-ja":
-        return model_type, _HAAS_JA_TARGET
-    if model_type in ("ja", "reazonspeech-ja"):
-        return "reazonspeech-ja", _REAZON_JA_TARGET
-    if model_type in ("ja-en", "reazonspeech-ja-en"):
-        return "reazonspeech-ja-en", _REAZON_JA_EN_TARGET
-    if model_type in ("ja-en-mls-5k", "reazonspeech-ja-en-mls-5k"):
-        return "reazonspeech-ja-en-mls-5k", _REAZON_JA_EN_MLS_TARGET
-    if model_type == "cohere_transcribe":
-        return model_type, _COHERE_TRANSCRIBE_TARGET
-    if model_type == "multilingual_streaming":
-        return model_type, _MULTILINGUAL_STREAMING_TARGET
-    if model_type == "nemo_transducer":
-        return model_type, _PARAKEET_TARGET
-    if model_type == "nemo_ctc":
-        if language == "de":
-            return model_type, _GERMAN_NEMO_TARGET
-        return model_type, _NEMO_CTC_EN_MEDIUM_TARGET
+    """Return (model_type, model_dir_name) for omitted --model-dir.
+
+    Raises ConfigError when there is no default model for the combination.
+    """
+    model_type = _MODEL_TYPE_ALIASES.get(model_type, model_type)
+    if model_type in _TYPE_DEFAULTS:
+        return model_type, _TYPE_DEFAULTS[model_type]
     if model_type:
-        return model_type, _PARAKEET_TARGET if offline else _MODEL_TARGET
+        target = None
+        if model_type == "nemo_transducer" and language == "en":
+            target = _PARAKEET_TARGET
+        elif model_type == "nemo_ctc":
+            target = _NEMO_CTC_DEFAULTS.get(language)
+        elif model_type in _EN_STREAMING_TYPES and language == "en" and not offline:
+            target = _MODEL_TARGET
+        if target is None:
+            raise ConfigError(
+                f"There is no default '{model_type}' model for language '{language}'"
+                f"{' with --offline' if offline else ''}."
+            )
+        return model_type, target
     # German: online uses streaming zipformer, offline uses NeMo CTC
     if language == "de":
         if offline:
             return "nemo_ctc", _GERMAN_NEMO_TARGET
         return "", _GERMAN_STREAMING_TARGET
-    if language in _ASR_LANGUAGE_DEFAULTS:
-        return _ASR_LANGUAGE_DEFAULTS[language]
-    if offline:
-        return model_type, _PARAKEET_TARGET
-    return model_type, _MODEL_TARGET
+    if language not in _ASR_LANGUAGE_DEFAULTS:
+        raise ConfigError(
+            f"There is no default model for language '{language}', only for "
+            f"{', '.join(sorted([*_ASR_LANGUAGE_DEFAULTS, 'de']))}."
+        )
+    return _ASR_LANGUAGE_DEFAULTS[language]
 
 
 # Model types that only ship an offline (VAD-segmented) pipeline — selecting
-# one of these without --offline gets --offline enabled automatically, both
-# by the CLI (_main_impl) and by resolve_language_model() below.
+# one of these without --offline gets --offline enabled automatically by
+# _uses_offline(), and the streaming-only directories below get it disabled.
 _OFFLINE_ONLY_TYPES = {
     "nemo_transducer", "whisper", "nemo_ctc", "sense_voice", "moonshine",
     "fire_red_asr", "cohere_transcribe", "reazonspeech-ja", "reazonspeech-ja-en",
@@ -964,6 +968,9 @@ _OFFLINE_ONLY_NAME_PATTERNS = (
     "parakeet", "nemo", "whisper", "sense_voice", "moonshine", "fire_red_asr",
     "cohere", "reazonspeech", "haas-ja",
 )
+_ONLINE_ONLY_NAMES = {
+    _MODEL_TARGET, _GERMAN_STREAMING_TARGET, _MULTILINGUAL_STREAMING_TARGET,
+}
 
 # Convenience aliases that _resolve_default_model()/CLI users can pass, remapped
 # to the model_type sherpa-onnx's from_transducer() actually accepts (it
@@ -976,35 +983,64 @@ _TRANSDUCER_AUTODETECT_ALIASES = {
 _CTC_TYPE_ALIASES = {"parakeet-ctc-ja"}
 
 
+def _uses_offline(model_type: str, model_dir_name: str, offline: bool) -> bool:
+    """Return whether the model runs in the offline pipeline; *offline* if it could be both."""
+    if model_type == "multilingual_streaming" or model_dir_name in _ONLINE_ONLY_NAMES:
+        return False
+    return (
+        offline
+        or model_type in _OFFLINE_ONLY_TYPES
+        or any(pat in model_dir_name.lower() for pat in _OFFLINE_ONLY_NAME_PATTERNS)
+    )
+
+
+def _engine_model_type(model_type: str) -> str:
+    """Return the model type that asr_engine's build functions take for a --model-type value."""
+    if model_type in _TRANSDUCER_AUTODETECT_ALIASES:
+        return ""
+    if model_type in _CTC_TYPE_ALIASES:
+        return "nemo_ctc"
+    return model_type
+
+
 def resolve_language_model(language: str, offline: bool = False) -> tuple[str, str, bool]:
     """Return (model_type, model_dir_name, offline) for `language`'s default
     ASR model — the same resolution `sherox.asr --lang <language>` performs
-    (including the offline-only auto-switch and the alias remapping needed
+    (including the automatic offline/online switch and the alias remapping needed
     before calling asr_engine.build_recognizer/build_offline_recognizer) —
     for library consumers that want sherox's per-language routing without
-    reimplementing its CLI-only pipeline.
+    reimplementing its CLI-only pipeline. Raises ConfigError for a language
+    without a default model.
 
     `offline` mirrors --offline: matters only for languages with distinct
-    online/offline defaults (currently just German); ignored (and possibly
-    overridden to True) for languages whose only registered default is
-    offline-only, such as English and Japanese.
+    online/offline defaults (currently just German). For the others the
+    returned value says what their only registered default is: offline for
+    English and Japanese, online for the multilingual streaming model.
     """
     language = _normalize_language(language)
     model_type, model_dir_name = _resolve_default_model(language, "", offline)
+    offline = _uses_offline(model_type, model_dir_name, offline)
+    return _engine_model_type(model_type), model_dir_name, offline
 
-    model_name_lower = model_dir_name.lower()
-    if not offline and (
-        model_type in _OFFLINE_ONLY_TYPES
-        or any(pat in model_name_lower for pat in _OFFLINE_ONLY_NAME_PATTERNS)
-    ):
-        offline = True
 
-    if model_type in _TRANSDUCER_AUTODETECT_ALIASES:
-        model_type = ""
-    if model_type in _CTC_TYPE_ALIASES:
-        model_type = "nemo_ctc"
-
-    return model_type, model_dir_name, offline
+def _select_model(args: argparse.Namespace, project_dir: Path) -> Path:
+    """Normalize args.model_type and args.language, and return the model directory."""
+    args.model_type = args.model_type.lower()
+    args.model_type = _MODEL_TYPE_ALIASES.get(args.model_type, args.model_type)
+    args.language = _normalize_language(args.language)
+    if args.model_dir is not None:
+        return project_dir / args.model_dir     # an absolute --model-dir stays as it is
+    # Use a type-specific default dir when the user didn't pass --model-dir explicitly.
+    try:
+        args.model_type, model_dir_name = _resolve_default_model(
+            args.language, args.model_type, args.offline
+        )
+    except ConfigError as exc:
+        _error(
+            f"{exc} Pass --model-dir, or another --model-type such as cohere_transcribe "
+            "(14 languages); ASR_MODEL.md lists the models."
+        )
+    return project_dir / "models" / model_dir_name
 
 
 def _validate_vad(vad_type: str, ten_vad_model: str, offline: bool, project_dir: Path) -> str:
@@ -1033,29 +1069,6 @@ def _validate_vad(vad_type: str, ten_vad_model: str, offline: bool, project_dir:
     return str(vad_path)
 
 
-def _safe_extract_tar(tar: tarfile.TarFile, path: Path) -> None:
-    """Safely extract tar contents to `path`, preventing path traversal and links.
-
-    This emulates the behavior of `filter="data"` available in Python 3.12+,
-    but is compatible with Python 3.8+.
-    """
-    base_path = path.resolve()
-    for member in tar.getmembers():
-        # Skip symlinks and hard links for safety.
-        if member.issym() or member.islnk():
-            continue
-
-        member_path = (base_path / member.name).resolve()
-        try:
-            # Ensure the target path is within the intended base directory.
-            member_path.relative_to(base_path)
-        except ValueError:
-            # Path traversal attempt or otherwise outside base directory; skip.
-            continue
-
-        tar.extract(member, path=base_path)
-
-
 def _validate_diarization_models(
     seg_model: str, emb_model: str, project_dir: Path
 ) -> tuple[str, str]:
@@ -1072,12 +1085,7 @@ def _validate_diarization_models(
             archive = models_dir / _DIAR_SEG_ARCHIVE
             _download_file(_DIAR_SEG_URL, archive)
             _info("Extracting segmentation model…")
-            try:
-                with tarfile.open(archive, "r:bz2") as tf:
-                    _safe_extract_tar(tf, models_dir)
-            except Exception as exc:  # noqa: BLE001
-                _error(f"Extraction failed: {exc}")
-            archive.unlink(missing_ok=True)
+            extract_archive(archive, _DIAR_SEG_EXTRACTED, seg_dir)
             if not seg_path.exists():
                 _error(f"Segmentation model not found after extraction: {seg_path}")
             _info(f"Segmentation model saved to '{seg_path}'.")
@@ -1122,41 +1130,37 @@ def _validate_punct(punct_model: str, project_dir: Path) -> str:
     else:
         _download_file(_PUNCT_URL, archive)
     _info("Extracting punctuation model…")
-    try:
-        with tarfile.open(archive, "r:bz2") as tf:
-            if sys.version_info >= (3, 12):
-                tf.extractall(models_dir, filter="data")
-            else:  # pragma: no cover
-                tf.extractall(models_dir, members=_safe_tar_members(tf, models_dir))
-    except Exception as exc:  # noqa: BLE001
-        _error(f"Extraction failed: {exc}")
-    extracted = models_dir / _PUNCT_EXTRACTED
-    if not extracted.is_dir():
-        _error(f"Expected punctuation model directory '{_PUNCT_EXTRACTED}' not found after extraction.")
-    extracted.rename(punct_dir)
-    archive.unlink(missing_ok=True)
+    extract_archive(archive, _PUNCT_EXTRACTED, punct_dir)
     _info(f"Punctuation model saved to '{punct_dir}'.")
     return str(punct_dir)
 
 
 def _validate_wav(path: str, sample_rate: int) -> None:
-    p = Path(path)
-    if not p.exists():
-        _error(f"Audio file not found: {path}")
-    try:
-        sf = _require_soundfile()
-        with sf.SoundFile(path) as f:
-            if f.channels != 1:
-                _error(
-                    f"Audio must be mono (1 channel), got {f.channels}.\n"
-                    f"  Convert: ffmpeg -i {path} -ar {sample_rate} -ac 1 out.wav"
-                )
-            if f.samplerate != sample_rate:
-                _info(
-                    f"Audio is {f.samplerate} Hz; resampling to {sample_rate} Hz."
-                )
-    except Exception as exc:
-        _error(f"Cannot read audio file: {exc}")
+    with print_errors():
+        file_rate = probe_audio(path, _info)
+    if file_rate != sample_rate:
+        _info(f"Audio is {file_rate} Hz; resampling to {sample_rate} Hz.")
+
+
+def _output_stems(wav_paths: list[str]) -> list[str]:
+    """Return the output file name, without extension, for each input of a batch.
+
+    This is the input's own name; inputs that share it also get the names of
+    the folders above them, as many as needed ("spk1_a" and "spk2_a").
+    """
+    paths = [Path(os.path.abspath(p)).with_suffix("").parts[1:] for p in wav_paths]
+    stems = [parts[-1] for parts in paths]
+    for depth in range(2, max(map(len, paths)) + 1):
+        count = Counter(stems)
+        stems = [
+            stem if count[stem] == 1 else "_".join(parts[-depth:])
+            for stem, parts in zip(stems, paths, strict=True)
+        ]
+    count = Counter(stems)
+    clashes = [p for p, stem in zip(wav_paths, stems, strict=True) if count[stem] > 1]
+    if clashes:
+        _error(f"These inputs would be written to the same output file: {', '.join(clashes)}")
+    return stems
 
 
 def _validate_mic() -> None:
@@ -1178,26 +1182,11 @@ def main() -> None:
 def _main_impl() -> None:
     args = parse_args()
     _validate_runtime_args(args)
-    # Normalize once so all downstream comparisons are case-insensitive.
-    args.model_type = args.model_type.lower()
-    # Canonicalize short Japanese aliases regardless of whether --model-dir was supplied.
-    _JA_ALIASES = {"ja": "reazonspeech-ja", "ja-en": "reazonspeech-ja-en", "ja-en-mls-5k": "reazonspeech-ja-en-mls-5k"}
-    args.model_type = _JA_ALIASES.get(args.model_type, args.model_type)
-    args.language = _normalize_language(args.language)
 
     # Resolve paths relative to the project root (one level above src/).
     project_dir = Path(__file__).resolve().parent.parent
-    # Use a type-specific default dir when the user didn't pass --model-dir explicitly.
-    if args.model_dir is None:
-        args.model_type, model_dir_name = _resolve_default_model(
-            args.language, args.model_type, args.offline
-        )
-        raw_model_dir = f"models/{model_dir_name}"
-    else:
-        raw_model_dir = args.model_dir
-    model_dir = Path(raw_model_dir)
-    if not model_dir.is_absolute():
-        model_dir = project_dir / model_dir
+    model_dir = _select_model(args, project_dir)
+    output_stems = _output_stems(args.wav) if args.wav and args.output_dir else None
 
     cfg = Config(
         model_dir=str(model_dir),
@@ -1234,26 +1223,18 @@ def _main_impl() -> None:
 
     _validate_model(cfg.model_dir, cfg.model_type)
 
-    # Auto-detect offline-only models and switch automatically.
-    model_name_lower = Path(cfg.model_dir).name.lower()
-    if not cfg.offline and (
-        cfg.model_type in _OFFLINE_ONLY_TYPES
-        or any(pat in model_name_lower for pat in _OFFLINE_ONLY_NAME_PATTERNS)
-    ):
-        _info(
-            f"Model '{Path(cfg.model_dir).name}' is offline-only — "
-            "enabling --offline automatically."
-        )
-        cfg.offline = True
-
-    # Remap model-type aliases that sherpa-onnx doesn't accept in from_transducer.
-    # Use "" so sherpa-onnx auto-detects the architecture from the model files.
-    if cfg.model_type in _TRANSDUCER_AUTODETECT_ALIASES:
-        cfg.model_type = ""
-
-    # Remap convenience CTC aliases to the sherpa-onnx nemo_ctc model type.
-    if cfg.model_type in _CTC_TYPE_ALIASES:
-        cfg.model_type = "nemo_ctc"
+    # Switch to the pipeline that the model needs.
+    model_name = Path(cfg.model_dir).name
+    offline = _uses_offline(cfg.model_type, model_name, cfg.offline)
+    if offline and not cfg.offline:
+        _info(f"Model '{model_name}' is offline-only — enabling --offline automatically.")
+    elif cfg.offline and not offline:
+        _info(f"Model '{model_name}' is streaming-only — ignoring --offline.")
+    cfg.offline = offline
+    if offline:
+        with print_errors():
+            check_vad_rate(cfg.sample_rate)
+    cfg.model_type = _engine_model_type(cfg.model_type)
 
     cfg.vad_model = _validate_vad(cfg.vad_type, cfg.ten_vad_model, cfg.offline, project_dir)
 
@@ -1275,15 +1256,12 @@ def _main_impl() -> None:
             cfg.diarization_seg_model, cfg.diarization_emb_model, project_dir
         )
 
-    model_name = Path(cfg.model_dir).name
     _info(f"Loading model '{model_name}' ({cfg.num_threads} threads)…")
 
     # Build models once before any batch processing.
     if cfg.offline:
         recognizer = build_offline_recognizer(cfg)
         warmup_offline_recognizer(recognizer, cfg.sample_rate)
-        vad_sample_rate = cfg.sample_rate  # WAV path uses cfg.sample_rate; mic path overrides below
-        cfg.sample_rate = vad_sample_rate
         vad = build_vad(cfg)
     else:
         recognizer = build_recognizer(cfg)
@@ -1298,15 +1276,36 @@ def _main_impl() -> None:
 
     _info("Model ready.\n")
 
+    def _transcribe(audio, subtitles, show_mic_level=False, progress_callback=None) -> None:
+        """Run the online or offline loop on *audio*, which has cfg.sample_rate."""
+        options = dict(
+            sample_rate=cfg.sample_rate,
+            show_mic_level=show_mic_level,
+            diarization=diarizer,
+            show_speaker_tag=args.speaker_tag,
+            word_timestamps=cfg.word_timestamps,
+            punctuation=punctuator,
+            subtitles=subtitles,
+            json_output=cfg.json_output,
+            no_color=cfg.no_color,
+        )
+        if cfg.offline:
+            run_offline_vad_streaming(
+                recognizer=recognizer,
+                vad=vad,
+                audio_gen=audio,
+                progress_callback=progress_callback,
+                debug_latency=cfg.debug_latency,
+                **options,
+            )
+        else:
+            run_streaming(recognizer, audio, final_only=args.final_only, **options)
+
     if args.wav:
         # Batch WAV mode: iterate over all provided paths.
-        output_dir = Path(args.output_dir) if args.output_dir else None
-        if output_dir:
-            output_dir.mkdir(parents=True, exist_ok=True)
-
         from rich.progress import Progress, BarColumn, TimeElapsedColumn, TimeRemainingColumn  # noqa: PLC0415
 
-        for wav_path in args.wav:
+        for index, wav_path in enumerate(args.wav):
             _info(f"Transcribing: {wav_path}\n")
             audio = read_wav(wav_path, target_sr=cfg.sample_rate, chunk_size=cfg.chunk_size)
             if cfg.denoise:
@@ -1342,134 +1341,48 @@ def _main_impl() -> None:
                     if use_progress and _tid is not None:
                         _prog.update(_tid, completed=elapsed)
 
-                if cfg.offline:
-                    run_offline_vad_streaming(
-                        recognizer=recognizer,
-                        vad=vad,
-                        audio_gen=audio,
-                        sample_rate=cfg.sample_rate,
-                        show_mic_level=False,
-                        diarization=diarizer,
-                        show_speaker_tag=args.speaker_tag,
-                        word_timestamps=cfg.word_timestamps,
-                        punctuation=punctuator,
-                        subtitles=subtitles,
-                        progress_callback=_progress_cb,
-                        json_output=cfg.json_output,
-                        no_color=cfg.no_color,
-                        debug_latency=cfg.debug_latency,
-                    )
-                else:
-                    run_streaming(
-                        recognizer,
-                        audio,
-                        sample_rate=cfg.sample_rate,
-                        show_mic_level=False,
-                        diarization=diarizer,
-                        show_speaker_tag=args.speaker_tag,
-                        word_timestamps=cfg.word_timestamps,
-                        punctuation=punctuator,
-                        subtitles=subtitles,
-                        final_only=args.final_only,
-                        json_output=cfg.json_output,
-                        no_color=cfg.no_color,
-                    )
+                _transcribe(audio, subtitles, progress_callback=_progress_cb)
 
             # Write output file if requested.
-            if subtitles:
-                if args.output:
-                    _write_subtitles(subtitles, args.output)
-                    _info(f"Output written to: {args.output}")
-                elif output_dir:
-                    stem = Path(wav_path).stem
-                    fmt = args.output_format
-                    out_path = str(output_dir / f"{stem}.{fmt}")
-                    _write_subtitles(subtitles, out_path)
-                    _info(f"Output written to: {out_path}")
+            if args.output:
+                _save_output(subtitles, args.output)
+            elif output_stems:
+                name = f"{output_stems[index]}.{args.output_format}"
+                _save_output(subtitles, str(Path(args.output_dir) / name))
     elif args.pipe:
         # Stdin/pipe mode — reads raw 16-bit LE mono PCM from stdin.
         _info("Reading PCM from stdin — send EOF (Ctrl+D) to stop.\n")
-        subtitles: list[tuple[float, float, str]] | None = [] if args.output else None
-        if cfg.offline:
-            cfg.sample_rate = args.capture_rate
-            vad = build_vad(cfg)
-            run_offline_vad_streaming(
-                recognizer=recognizer,
-                vad=vad,
-                audio_gen=pipe_stream(capture_rate=args.capture_rate, chunk_size=cfg.chunk_size),
-                sample_rate=args.capture_rate,
-                show_mic_level=False,
-                diarization=diarizer,
-                show_speaker_tag=args.speaker_tag,
-                word_timestamps=cfg.word_timestamps,
-                punctuation=punctuator,
-                json_output=cfg.json_output,
-                no_color=cfg.no_color,
-                debug_latency=cfg.debug_latency,
-            )
-        else:
-            run_streaming(
-                recognizer,
-                pipe_stream(capture_rate=args.capture_rate, chunk_size=cfg.chunk_size),
-                sample_rate=args.capture_rate,
-                show_mic_level=False,
-                diarization=diarizer,
-                show_speaker_tag=args.speaker_tag,
-                word_timestamps=cfg.word_timestamps,
-                punctuation=punctuator,
-                final_only=args.final_only,
-                subtitles=subtitles,
-                json_output=cfg.json_output,
-                no_color=cfg.no_color,
-            )
-        if subtitles and args.output:
-            _write_subtitles(subtitles, args.output)
-            _info(f"Output written to: {args.output}")
+        audio = pipe_stream(capture_rate=args.capture_rate, chunk_size=cfg.chunk_size)
+        subtitles = []
+        _transcribe(resample_stream(audio, args.capture_rate, cfg.sample_rate), subtitles)
+        if args.output:
+            _save_output(subtitles, args.output)
     else:
-        # Microphone mode — rebuild VAD with capture_rate so it matches input.
-        # Collect subtitles unless the user explicitly opted out of the
-        # automatic temp-dir save AND didn't ask for an explicit --output(-dir).
-        want_transcript = bool(args.output) or bool(args.output_dir) or not args.no_save_transcript
-        subtitles: list[tuple[float, float, str]] | None = [] if want_transcript else None
-        if cfg.offline:
-            cfg.sample_rate = args.capture_rate
-            vad = build_vad(cfg)
-            _info("Listening on microphone — press Ctrl+C to stop.\n")
-            run_offline_vad_streaming(
-                recognizer=recognizer,
-                vad=vad,
-                audio_gen=mic_stream(capture_rate=args.capture_rate, chunk_size=cfg.chunk_size),
-                sample_rate=args.capture_rate,
-                show_mic_level=cfg.show_mic_level,
-                diarization=diarizer,
-                show_speaker_tag=args.speaker_tag,
-                word_timestamps=cfg.word_timestamps,
-                punctuation=punctuator,
-                subtitles=subtitles,
-                json_output=cfg.json_output,
-                no_color=cfg.no_color,
-                debug_latency=cfg.debug_latency,
-            )
-        else:
-            _info("Listening on microphone — press Ctrl+C to stop.\n")
-            run_streaming(
-                recognizer,
-                mic_stream(capture_rate=args.capture_rate, chunk_size=cfg.chunk_size),
-                sample_rate=args.capture_rate,
-                show_mic_level=cfg.show_mic_level,
-                diarization=diarizer,
-                show_speaker_tag=args.speaker_tag,
-                word_timestamps=cfg.word_timestamps,
-                punctuation=punctuator,
-                subtitles=subtitles,
-                final_only=args.final_only,
-                json_output=cfg.json_output,
-                no_color=cfg.no_color,
-            )
-        if subtitles:
-            out_path = _mic_transcript_path(args, model_name)
-            _write_subtitles(subtitles, out_path)
-            _info(f"Transcript saved to: {out_path}")
+        # Microphone mode. The transcript is saved unless the user opted out of
+        # the automatic temp-dir save AND didn't ask for an explicit --output(-dir).
+        audio = mic_stream(capture_rate=args.capture_rate, chunk_size=cfg.chunk_size)
+        subtitles = []
+        _info("Listening on microphone — press Ctrl+C to stop.\n")
+        _transcribe(
+            resample_stream(audio, args.capture_rate, cfg.sample_rate),
+            subtitles,
+            show_mic_level=cfg.show_mic_level,
+        )
+        requested = bool(args.output or args.output_dir)
+        if requested or (subtitles and not args.no_save_transcript):
+            _save_output(subtitles, _mic_transcript_path(args, model_name), "Transcript saved to")
+
+
+def _save_output(
+    subtitles: list[tuple[float, float, str]], path: str, message: str = "Output written to"
+) -> None:
+    """Write the transcript to *path*, or say that there is nothing to write."""
+    if not subtitles:
+        _info(f"No speech found; not written: {path}")
+        return
+    with print_errors():
+        _write_subtitles(subtitles, path)
+    _info(f"{message}: {path}")
 
 
 def _write_subtitles(subtitles: list[tuple[float, float, str]], path: str) -> None:
@@ -1499,9 +1412,7 @@ def _mic_transcript_path(args: argparse.Namespace, model_name: str) -> str:
         return args.output
     stem = _mic_transcript_stem(model_name)
     if args.output_dir:
-        out_dir = Path(args.output_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        return str(out_dir / f"{stem}.{args.output_format}")
+        return str(Path(args.output_dir) / f"{stem}.{args.output_format}")
     return str(Path(tempfile.gettempdir()) / f"{stem}.{args.output_format}")
 
 

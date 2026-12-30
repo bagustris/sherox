@@ -123,17 +123,23 @@ The Japanese model emits **hiragana**, so with `--language ja` sherox:
    and ignored. If your transcript already has a space between words, pass
    `--pretokenized` to keep them as they are;
 2. **converts each word to its hiragana reading** (kanji, katakana, numbers,
-   dates such as `4月1日`, and the symbols and Latin words the dictionary knows,
-   such as `%`, `℃`, `kg` and `NHK`), using the surrounding words as context. The
-   output still shows the word as written.
+   dates such as `4月1日`, counters such as `4時` or `一本`, and the symbols and
+   Latin words the dictionary knows, such as `%`, `℃`, `kg` and `NHK`), using the
+   surrounding words as context. The output still shows the word as written.
 
 Both steps use `fugashi` with the `unidic-lite` dictionary. A `--pretokenized`
 transcript written only in kana needs neither, so `sherox[align]` is enough.
 Step 2 also applies to a `--model-dir` whose vocabulary has hiragana but no
 kanji; if it has katakana too, katakana words are left as they are.
 
-Known limits: a wrong dictionary reading (names, 何 as なに/なん, counters such
-as 一人 or 4時) shifts times slightly rather than failing. Numbers of more than 8
+Numbers with 時, 人, つ, 分, 本, 杯, 匹, 個, 階, 年, 日 or 歳 get the standard
+reading of the counter, in digits and in kanji: 4時 よじ, 1人 ひとり, 10分 じゅっぷん,
+三本 さんぼん, 20歳 はたち. Where two readings are common, one is used whatever the
+speaker says: 7時 しちじ (not ななじ), 7人 しちにん (not ななにん), 8階 はっかい (not
+はちかい), 3階 さんがい (not さんかい).
+
+Known limits: a wrong dictionary reading (names, 何 as なに/なん, other counters
+such as 1回 or 6ヶ月) shifts times slightly rather than failing. Numbers of more than 8
 digits are read digit by digit unless they have thousands separators. Latin
 words the dictionary lacks (`YouTube`) have no reading and come back `unaligned`
 unless kana is attached to them (`YouTubeを` is timed by its `を` only), so write
@@ -215,8 +221,9 @@ for Japanese: that needs a documented Japanese phone model.
 - `spoken` is what was aligned. `source` is `"spelling"` if that is the word as
   written, `"dictionary"` if it is a predicted reading or pronunciation (which can
   be wrong), and `null` if there is nothing to align.
-- `ambiguous`: the dictionary has other readings (何: なに/なん), or the reading
-  depends on a counter (3時). For Japanese the reading comes from the context; for
+- `ambiguous`: the dictionary has other readings (何: なに/なん), or the word has
+  digits, which can often be read in more than one way (7時: しちじ/ななじ, 10分:
+  じゅっぷん/じっぷん). For Japanese the reading comes from the context; for
   English the pronunciation that fits the audio best is used.
 - `offset`: position of the unit in `word`, in Unicode characters; `null` if
   `source` is `"dictionary"`.

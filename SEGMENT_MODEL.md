@@ -44,3 +44,6 @@ sherox.segment --wav audio.wav --vad-model ten-vad --ten-vad-model ten-vad.onnx
 - `--min-speech`
 - `--sample-rate`
 - `--capture-rate`
+- `--output-dir`: save each segment as a WAV file
+- `--csv`: with `--wav`, write the segments as a table with the columns `file`, `start` and
+  `end` (seconds), and `segment_file` with `--output-dir`. `sherox.predict --segments` reads it.

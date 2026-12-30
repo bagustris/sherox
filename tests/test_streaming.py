@@ -1,48 +1,23 @@
-import io
-import sys
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
 
+from sherox import ConfigError
 from sherox.streaming import (
-    _PREFIX,
-    _clear_line,
     _flush_tail,
     _is_dark_terminal,
     _speaker_colour,
     _rich_print,
     _dominant_speaker,
     _decode_and_print,
+    _run_asr,
+    _run_asr_full,
     run_offline_vad_streaming,
     run_streaming,
 )
-
-
-# ---------------------------------------------------------------------------
-# _clear_line
-# ---------------------------------------------------------------------------
-
-class TestClearLine:
-    def test_does_nothing_for_empty_partial(self, capsys):
-        _clear_line("")
-        assert capsys.readouterr().out == ""
-
-    def test_writes_carriage_return_for_nonempty_partial(self, capsys):
-        _clear_line("hello")
-        assert "\r" in capsys.readouterr().out
-
-    def test_clears_exactly_prefix_plus_partial_width(self):
-        partial = "test text"
-        expected_spaces = " " * (len(_PREFIX) + len(partial))
-        buf = io.StringIO()
-        with patch("sys.stdout", buf):
-            _clear_line(partial)
-        assert expected_spaces in buf.getvalue()
-
-    def test_clears_single_character_partial(self, capsys):
-        _clear_line("x")
-        assert "\r" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -60,28 +35,20 @@ class TestFlushTail:
         )
         return recognizer, stream
 
-    def test_prints_remaining_text(self, capsys):
+    def test_returns_remaining_text(self):
         recognizer, stream = self._make_recognizer("hello world")
-        _flush_tail(recognizer, stream, 16000, "")
-        assert "hello world" in capsys.readouterr().out
-
-    def test_no_content_printed_when_empty(self, capsys):
-        recognizer, stream = self._make_recognizer("")
-        _flush_tail(recognizer, stream, 16000, "")
-        # Only the trailing newline should be written
-        out = capsys.readouterr().out
-        assert out == "\n"
+        assert _flush_tail(recognizer, stream, 16000) == "hello world"
 
     def test_appends_half_second_of_silence(self):
         recognizer, stream = self._make_recognizer("")
-        _flush_tail(recognizer, stream, 16000, "")
+        _flush_tail(recognizer, stream, 16000)
         tail = stream.accept_waveform.call_args[0][1]
         assert len(tail) == 8000  # int(16000 * 0.5)
         assert np.all(tail == 0.0)
 
     def test_tail_silence_uses_correct_sample_rate(self):
         recognizer, stream = self._make_recognizer("")
-        _flush_tail(recognizer, stream, 48000, "")
+        _flush_tail(recognizer, stream, 48000)
         tail = stream.accept_waveform.call_args[0][1]
         assert len(tail) == 24000  # int(48000 * 0.5)
 
@@ -89,13 +56,8 @@ class TestFlushTail:
         recognizer, stream = self._make_recognizer("")
         # Simulate two decode iterations needed
         recognizer.is_ready.side_effect = [True, True, False]
-        _flush_tail(recognizer, stream, 16000, "")
+        _flush_tail(recognizer, stream, 16000)
         assert recognizer.decode_stream.call_count == 2
-
-    def test_always_writes_newline(self, capsys):
-        recognizer, stream = self._make_recognizer("some text")
-        _flush_tail(recognizer, stream, 16000, "")
-        assert capsys.readouterr().out.endswith("\n")
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +79,7 @@ class TestRunStreaming:
         )
         rec.is_endpoint.return_value = True
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, iter([np.zeros(2560, dtype="float32")]))
 
         assert "hello world" in capsys.readouterr().out
@@ -127,12 +89,12 @@ class TestRunStreaming:
         rec.get_result.return_value = MagicMock(strip=MagicMock(return_value=""))
         rec.is_endpoint.return_value = True
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, iter([np.zeros(2560, dtype="float32")]))
 
-        assert capsys.readouterr().out == ""
+        assert capsys.readouterr().out.strip() == ""
 
-    def test_partial_written_in_place(self, capsys):
+    def test_partial_written_in_place(self, capsys, tty):
         rec, stream = self._make_recognizer()
         results = ["partial", "partial longer"]
         rec.get_result.side_effect = [
@@ -140,7 +102,7 @@ class TestRunStreaming:
         ]
         rec.is_endpoint.return_value = False
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, iter([np.zeros(2560, dtype="float32"),
                                      np.zeros(2560, dtype="float32")]))
 
@@ -153,7 +115,7 @@ class TestRunStreaming:
         rec.get_result.return_value = MagicMock(strip=MagicMock(return_value="text"))
         rec.is_endpoint.return_value = True
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, iter([np.zeros(2560, dtype="float32")]))
 
         rec.reset.assert_called_once_with(stream)
@@ -164,7 +126,7 @@ class TestRunStreaming:
         rec.is_endpoint.return_value = False
         chunks = [np.zeros(2560, dtype="float32")] * 3
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, iter(chunks), sample_rate=16000)
 
         assert stream.accept_waveform.call_count == 3
@@ -178,7 +140,7 @@ class TestRunStreaming:
             yield np.zeros(2560, dtype="float32")
             raise KeyboardInterrupt
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, interrupt_gen())  # must not propagate
 
     def test_flush_tail_always_called(self):
@@ -186,17 +148,17 @@ class TestRunStreaming:
         rec.get_result.return_value = MagicMock(strip=MagicMock(return_value=""))
         rec.is_endpoint.return_value = False
 
-        with patch("sherox.streaming._flush_tail") as mock_flush:
+        with patch("sherox.streaming._flush_tail", return_value="") as mock_flush:
             run_streaming(rec, iter([np.zeros(2560, dtype="float32")]))
 
         mock_flush.assert_called_once()
 
-    def test_mic_level_bar_shown_when_enabled(self, capsys):
+    def test_mic_level_bar_shown_when_enabled(self, capsys, tty):
         rec, stream = self._make_recognizer()
         rec.get_result.return_value = MagicMock(strip=MagicMock(return_value=""))
         rec.is_endpoint.return_value = False
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(
                 rec,
                 iter([np.ones(2560, dtype="float32") * 0.1]),
@@ -205,12 +167,12 @@ class TestRunStreaming:
 
         assert "mic:" in capsys.readouterr().out
 
-    def test_mic_level_bar_hidden_when_disabled(self, capsys):
+    def test_mic_level_bar_hidden_when_disabled(self, capsys, tty):
         rec, stream = self._make_recognizer()
         rec.get_result.return_value = MagicMock(strip=MagicMock(return_value=""))
         rec.is_endpoint.return_value = False
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(
                 rec,
                 iter([np.ones(2560, dtype="float32") * 0.1]),
@@ -219,7 +181,7 @@ class TestRunStreaming:
 
         assert "mic:" not in capsys.readouterr().out
 
-    def test_final_only_suppresses_partial(self, capsys):
+    def test_final_only_suppresses_partial(self, capsys, tty):
         """When final_only=True, intermediate partial hypotheses are not printed."""
         rec, stream = self._make_recognizer()
         partials = ["partial one", "partial two longer"]
@@ -228,7 +190,7 @@ class TestRunStreaming:
         ]
         rec.is_endpoint.return_value = False
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(
                 rec,
                 iter([np.zeros(2560, dtype="float32"),
@@ -247,7 +209,7 @@ class TestRunStreaming:
         )
         rec.is_endpoint.return_value = True
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(
                 rec,
                 iter([np.zeros(2560, dtype="float32")]),
@@ -256,7 +218,7 @@ class TestRunStreaming:
 
         assert "final segment" in capsys.readouterr().out
 
-    def test_final_only_default_is_false(self, capsys):
+    def test_final_only_default_is_false(self, capsys, tty):
         """Omitting final_only keeps the previous partial-output behaviour."""
         rec, stream = self._make_recognizer()
         rec.get_result.return_value = MagicMock(
@@ -264,7 +226,7 @@ class TestRunStreaming:
         )
         rec.is_endpoint.return_value = False
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, iter([np.zeros(2560, dtype="float32")]))
 
         assert "streaming partial" in capsys.readouterr().out
@@ -354,7 +316,7 @@ class TestRunOfflineVadStreaming:
 
         run_offline_vad_streaming(rec, vad, interrupt_gen())  # must not propagate
 
-    def test_mic_level_bar_shown_when_enabled(self, capsys):
+    def test_mic_level_bar_shown_when_enabled(self, capsys, tty):
         rec = self._make_recognizer_with_text("")
         vad = MagicMock()
         vad.empty.return_value = True
@@ -366,6 +328,57 @@ class TestRunOfflineVadStreaming:
         )
 
         assert "mic:" in capsys.readouterr().out
+
+    def test_vad_is_reset_for_every_file(self):
+        """The VAD counts samples until reset(), so times of a second file would be shifted."""
+        rec = self._make_recognizer_with_text("")
+        vad = MagicMock()
+        vad.empty.return_value = True
+
+        run_offline_vad_streaming(rec, vad, iter([np.zeros(1600, dtype="float32")]))
+
+        assert [c[0] for c in vad.method_calls[:2]] == ["reset", "accept_waveform"]
+
+    def test_too_short_segment_never_reaches_the_recognizer(self):
+        """sherpa-onnx crashes the process (SIGSEGV) on 0 or 1 samples."""
+        rec = self._make_recognizer_with_text("text")
+        for samples in (0, 1, 1599):
+            assert _run_asr(rec, np.zeros(samples, dtype="float32"), 16000) == ""
+        rec.create_stream.assert_not_called()
+        assert _run_asr(rec, np.zeros(1600, dtype="float32"), 16000) == "text"
+
+    @pytest.mark.parametrize("whisper_encoder, decoded_s", [
+        ("tiny.en-encoder.onnx", [25.05, 24.95]),
+        ("", [50.0]),
+    ])
+    def test_long_audio_is_cut_for_whisper_only(self, whisper_encoder, decoded_s):
+        """Whisper ignores everything after 30 s; the cut is made where it is quiet."""
+        audio = np.ones(50 * 16000, dtype="float32")
+        audio[25 * 16000 : 25 * 16000 + 1600] = 0.01
+        rec = MagicMock()
+        rec.config.model_config.whisper.encoder = whisper_encoder
+        fed = []
+
+        def make_stream():
+            n = len(fed) + 1
+            stream = MagicMock()
+            stream.accept_waveform.side_effect = lambda sr, x: fed.append(len(x) / sr)
+            stream.result = SimpleNamespace(text=f" part{n} ", tokens=[f"t{n}"], timestamps=[1.0])
+            return stream
+
+        rec.create_stream.side_effect = make_stream
+        result = _run_asr_full(rec, audio, 16000)
+        assert fed == pytest.approx(decoded_s)
+        parts = range(1, len(decoded_s) + 1)
+        assert result.text == " ".join(f"part{n}" for n in parts)
+        assert result.tokens == [f"t{n}" for n in parts]
+        assert result.timestamps == pytest.approx([1.0, 26.05][: len(decoded_s)])
+
+    def test_json_output_has_no_blank_line(self, capsys):
+        vad = MagicMock()
+        vad.empty.return_value = True
+        run_offline_vad_streaming(MagicMock(), vad, iter([]), json_output=True)
+        assert capsys.readouterr().out == ""
 
     def test_empty_segment_text_not_printed(self, capsys):
         rec = self._make_recognizer_with_text("   ")  # whitespace only
@@ -461,6 +474,12 @@ class TestRichPrint:
         out = capsys.readouterr().out
         assert "Speaker" not in out
 
+    def test_long_text_stays_on_one_line_when_not_a_terminal(self, capsys):
+        text = "word " * 40 + "end"
+        _rich_print(text)
+        _rich_print(text, speaker_id=1)
+        assert capsys.readouterr().out == f"  {text}\n" * 2
+
 
 # ---------------------------------------------------------------------------
 # _dominant_speaker
@@ -514,7 +533,7 @@ class TestRunStreamingIsReady:
         rec.get_result.return_value = MagicMock(strip=MagicMock(return_value=""))
         rec.is_endpoint.return_value = False
 
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(rec, iter([np.zeros(2560, dtype="float32")]))
 
         rec.decode_stream.assert_called_once_with(stream)
@@ -525,43 +544,138 @@ class TestRunStreamingIsReady:
 # ---------------------------------------------------------------------------
 
 class TestRunStreamingMicLevelEndpoint:
-    def test_clears_mic_level_line_at_endpoint_with_text(self, capsys):
+    def test_clears_mic_level_line_at_endpoint_with_text(self, capsys, tty):
         rec = MagicMock()
-        stream = MagicMock()
-        rec.create_stream.return_value = stream
         rec.is_ready.return_value = False
-        rec.get_result.return_value = MagicMock(strip=MagicMock(return_value="text"))
-        rec.is_endpoint.return_value = True
+        rec.get_result.side_effect = ["", "text"]
+        rec.is_endpoint.side_effect = [False, True]
 
-        with patch("sherox.streaming._flush_tail"), \
-             patch("sherox.streaming.shutil.get_terminal_size", return_value=MagicMock(columns=80)):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(
                 rec,
-                iter([np.ones(2560, dtype="float32") * 0.1]),
+                iter([np.ones(2560, dtype="float32") * 0.1] * 2),
                 show_mic_level=True,
             )
 
+        bar, after = capsys.readouterr().out.split("text")[0].rsplit("0.1000", 1)
+        assert "mic:" in bar
+        assert after.endswith(" \r  ")     # blanked before the text is printed
+
+
+# ---------------------------------------------------------------------------
+# run_streaming — one queue for finished utterances
+# ---------------------------------------------------------------------------
+
+class _FakeOnlineRecognizer:
+    """Turns each chunk into the word given for it; "" is silence that ends the utterance."""
+
+    def __init__(self, *words):
+        self.words = list(words)
+
+    def create_stream(self):
+        self.said = []
+        return self
+
+    def accept_waveform(self, sample_rate, chunk):
+        self.said.append(self.words.pop(0) if self.words else "")
+
+    def is_ready(self, stream):
+        return False
+
+    def get_result(self, stream):
+        return " ".join(w for w in self.said if w)
+
+    def get_result_all(self, stream):
+        words = [w for w in self.said if w]
+        return SimpleNamespace(tokens=words, timestamps=[float(i) for i in range(len(words))])
+
+    def is_endpoint(self, stream):
+        return self.said[-1] == ""
+
+    def reset(self, stream):
+        self.said = []
+
+
+def _turns(speaker):
+    return SimpleNamespace(
+        sort_by_start_time=lambda: [SimpleNamespace(start=0.0, end=1.0, speaker=speaker)]
+    )
+
+
+def _seconds(count):
+    return iter([np.ones(16000, dtype="float32")] * count)
+
+
+class TestRunStreamingUtterances:
+    def test_last_utterance_without_endpoint_reaches_the_subtitles(self, capsys):
+        subtitles = []
+        rec = _FakeOnlineRecognizer("one", "", "two", "three")
+        run_streaming(rec, _seconds(4), subtitles=subtitles)
+        assert subtitles == [(0.0, 2.0, "one"), (2.0, 4.0, "two three")]
+        assert capsys.readouterr().out.count("two three") == 1
+
+    def test_last_utterance_gets_speaker_and_punctuation(self, capsys):
+        diarization = SimpleNamespace(process=lambda samples: _turns(1))
+        punctuation = SimpleNamespace(add_punctuation=lambda text: text + ".")
+        run_streaming(
+            _FakeOnlineRecognizer("tail"), _seconds(1), diarization=diarization,
+            punctuation=punctuation, show_speaker_tag=True, no_color=True,
+        )
+        assert "[Speaker 1] tail." in capsys.readouterr().out
+
+    def test_every_utterance_is_diarized_while_the_worker_is_busy(self, capsys):
+        started, release = threading.Event(), threading.Event()
+        lengths = []
+
+        def process(samples):
+            lengths.append(len(samples))
+            started.set()
+            assert release.wait(5)
+            return _turns(len(lengths))
+
+        def audio():
+            for i, chunk in enumerate(_seconds(5)):
+                if i == 4:
+                    assert started.wait(5)
+                    release.set()
+                yield chunk
+
+        subtitles = []
+        run_streaming(
+            _FakeOnlineRecognizer("one", "", "two", "", "three"), audio(),
+            diarization=SimpleNamespace(process=process), show_speaker_tag=True,
+            subtitles=subtitles, no_color=True,
+        )
         out = capsys.readouterr().out
-        # The line-clear sequence should contain spaces
-        assert " " * 40 in out or "\r" in out
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        assert lines == ["[Speaker 1] one", "[Speaker 2] two", "[Speaker 3] three"]
+        assert [text for _, _, text in subtitles] == ["one", "two", "three"]
+        assert lengths == [32000, 32000, 16000]
 
-    def test_clears_mic_level_falls_back_on_oserror(self, capsys):
-        rec = MagicMock()
-        stream = MagicMock()
-        rec.create_stream.return_value = stream
-        rec.is_ready.return_value = False
-        rec.get_result.return_value = MagicMock(strip=MagicMock(return_value="text"))
-        rec.is_endpoint.return_value = True
+    def test_word_timestamps_belong_to_the_printed_utterance(self, capsys):
+        run_streaming(
+            _FakeOnlineRecognizer("one", "two", "", "three"), _seconds(4), word_timestamps=True,
+        )
+        out = capsys.readouterr().out
+        assert "[one@0.00s  two@1.00s]" in out
+        assert "[three@0.00s]" in out
 
-        with patch("sherox.streaming._flush_tail"), \
-             patch("sherox.streaming.shutil.get_terminal_size", side_effect=OSError):
-            run_streaming(
-                rec,
-                iter([np.ones(2560, dtype="float32") * 0.1]),
-                show_mic_level=True,
-            )
+    def test_no_control_characters_when_not_a_terminal(self, capsys):
+        run_streaming(
+            _FakeOnlineRecognizer("one", "two", "", "three"), _seconds(4), show_mic_level=True,
+        )
+        out = capsys.readouterr().out
+        assert "\r" not in out
+        assert "mic:" not in out
+        assert out == "  one two\n  three\n\n"
 
-        # Should not raise — just uses fallback width=80
+    def test_json_output_is_only_json(self, capsys, tty):
+        run_streaming(
+            _FakeOnlineRecognizer("one", "", "two"), _seconds(3), json_output=True,
+            show_mic_level=True,
+        )
+        lines = capsys.readouterr().out.splitlines()
+        assert [_json.loads(line)["text"] for line in lines] == ["one", "two"]
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +705,7 @@ class TestRunStreamingDiarization:
         mock_executor = MagicMock()
         mock_executor.submit.return_value = mock_future
 
-        with patch("sherox.streaming._flush_tail"), \
+        with patch("sherox.streaming._flush_tail", return_value=""), \
              patch("sherox.streaming.ThreadPoolExecutor", return_value=mock_executor):
             run_streaming(
                 rec,
@@ -615,7 +729,7 @@ class TestRunStreamingDiarization:
         mock_executor = MagicMock()
         mock_executor.submit.return_value = mock_future
 
-        with patch("sherox.streaming._flush_tail"), \
+        with patch("sherox.streaming._flush_tail", return_value=""), \
              patch("sherox.streaming.ThreadPoolExecutor", return_value=mock_executor):
             run_streaming(
                 rec,
@@ -638,7 +752,7 @@ class TestRunStreamingDiarization:
         mock_executor = MagicMock()
         mock_executor.submit.return_value = mock_future
 
-        with patch("sherox.streaming._flush_tail"), \
+        with patch("sherox.streaming._flush_tail", return_value=""), \
              patch("sherox.streaming.ThreadPoolExecutor", return_value=mock_executor), \
              patch("sherox.streaming.logging.debug") as mock_log:
             run_streaming(
@@ -649,48 +763,6 @@ class TestRunStreamingDiarization:
 
         # logging.debug should have been called for the exception
         mock_log.assert_called()
-
-    def test_busy_worker_skips_diarization(self, capsys):
-        """When the previous diarization is still running, new text is flushed immediately."""
-        rec = MagicMock()
-        stream = MagicMock()
-        rec.create_stream.return_value = stream
-        rec.is_ready.return_value = False
-        # First endpoint: text "first", second: text "second"
-        rec.get_result.side_effect = [
-            MagicMock(strip=MagicMock(return_value="first")),
-            MagicMock(strip=MagicMock(return_value="second")),
-        ]
-        rec.is_endpoint.return_value = True
-        diarization = MagicMock()
-
-        # First submit returns a NOT-done future
-        not_done_future = MagicMock()
-        not_done_future.done.return_value = False  # still running
-
-        done_future = MagicMock()
-        done_future.done.return_value = True
-        diar_result = MagicMock()
-        diar_result.sort_by_start_time.return_value = []
-        done_future.result.return_value = diar_result
-
-        mock_executor = MagicMock()
-        mock_executor.submit.side_effect = [not_done_future, done_future]
-
-        with patch("sherox.streaming._flush_tail"), \
-             patch("sherox.streaming.ThreadPoolExecutor", return_value=mock_executor):
-            run_streaming(
-                rec,
-                iter([
-                    np.ones(2560, dtype="float32"),
-                    np.ones(2560, dtype="float32"),
-                ]),
-                diarization=diarization,
-            )
-
-        out = capsys.readouterr().out
-        # Both utterances should appear in output
-        assert "first" in out or "second" in out
 
     def test_audio_buf_populated_with_diarization(self):
         """audio_buf is accumulated when diarization is enabled."""
@@ -706,7 +778,7 @@ class TestRunStreamingDiarization:
         mock_executor = MagicMock()
         mock_executor.submit.return_value = mock_future
 
-        with patch("sherox.streaming._flush_tail"), \
+        with patch("sherox.streaming._flush_tail", return_value=""), \
              patch("sherox.streaming.ThreadPoolExecutor", return_value=mock_executor):
             run_streaming(
                 rec,
@@ -821,6 +893,11 @@ class TestWriteSrt:
         assert "00:00:02,000 --> 00:00:03,000" in text
         assert "Goodbye" in text
 
+    def test_times_are_rounded_not_cut(self, tmp_path):
+        out = tmp_path / "out.srt"
+        write_srt([(2.3, 59.9996, "Hi")], str(out))     # 2.3 % 1 is 0.29999999999999982
+        assert "00:00:02,300 --> 00:01:00,000" in out.read_text(encoding="utf-8")
+
     def test_empty_subtitles_creates_file(self, tmp_path):
         out = str(tmp_path / "empty.srt")
         write_srt([], out)
@@ -853,6 +930,19 @@ class TestWriteTxt:
         out = str(tmp_path / "empty.txt")
         write_txt([], out)
         assert open(out).read() == ""
+
+
+@pytest.mark.parametrize("writer, name", [(write_srt, "a.srt"), (write_vtt, "a.vtt"), (write_txt, "a.txt")])
+class TestSubtitleFiles:
+    def test_creates_missing_folders(self, writer, name, tmp_path):
+        out = tmp_path / "new" / "dir" / name
+        writer([(0.0, 1.0, "Hi")], str(out))
+        assert "Hi" in out.read_text(encoding="utf-8")
+
+    def test_unwritable_path_is_a_config_error(self, writer, name, tmp_path):
+        (tmp_path / "file").write_text("")
+        with pytest.raises(ConfigError, match="Could not write output"):
+            writer([(0.0, 1.0, "Hi")], str(tmp_path / "file" / name))
 
 
 # ---------------------------------------------------------------------------
@@ -944,7 +1034,7 @@ class TestRunStreamingJsonOutput:
                 pass
         assert any(obj.get("type") == "segment" and "hello test" in obj.get("text", "") for obj in json_lines)
 
-    def test_json_output_suppresses_partials(self, capsys):
+    def test_json_output_suppresses_partials(self, capsys, tty):
         """Partial hypothesis writes (\r lines) must not appear in json_output mode."""
         recognizer = MagicMock()
         stream = MagicMock()
@@ -1050,7 +1140,7 @@ class TestJsonTimestamps:
         recognizer, _ = self._make_recognizer_multi_chunk("hello", endpoint_on=1)
         # One chunk of 1 second
         audio = iter([np.zeros(16000, dtype=np.float32)])
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(recognizer, audio, sample_rate=16000, json_output=True)
         lines = [l.strip() for l in capsys.readouterr().out.split("\n") if l.strip()]
         objs = [_json.loads(l) for l in lines if l.startswith("{")]
@@ -1063,7 +1153,7 @@ class TestJsonTimestamps:
         chunk_size = 8000   # 0.5 s @ 16 kHz
         recognizer, _ = self._make_recognizer_multi_chunk("three chunks", endpoint_on=3)
         audio = iter([np.zeros(chunk_size, dtype=np.float32)] * 3)
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(recognizer, audio, sample_rate=16000, json_output=True)
         lines = [l.strip() for l in capsys.readouterr().out.split("\n") if l.strip()]
         objs = [_json.loads(l) for l in lines if l.startswith("{")]
@@ -1091,7 +1181,7 @@ class TestJsonTimestamps:
 
         chunk_size = 8000  # 0.5s
         audio = iter([np.zeros(chunk_size, dtype=np.float32)] * 4)
-        with patch("sherox.streaming._flush_tail"):
+        with patch("sherox.streaming._flush_tail", return_value=""):
             run_streaming(recognizer, audio, sample_rate=16000, json_output=True)
         lines = [l.strip() for l in capsys.readouterr().out.split("\n") if l.strip()]
         objs = [_json.loads(l) for l in lines if l.startswith("{")]
@@ -1101,16 +1191,12 @@ class TestJsonTimestamps:
             f"Overlapping segments: {segs[0]} / {segs[1]}"
         )
 
-    def test_flush_tail_end_is_greater_than_start(self, capsys):
-        """_flush_tail with start_s < end_s must emit start < end in JSON."""
-        recognizer = MagicMock()
-        stream = MagicMock()
-        recognizer.is_ready.return_value = False
-        recognizer.get_result.return_value = MagicMock(strip=MagicMock(return_value="tail"))
-        _flush_tail(recognizer, stream, 16000, "", json_output=True,
-                    start_s=1.5, end_s=2.5)
-        obj = _json.loads(capsys.readouterr().out.strip())
-        assert obj["start"] == 1.5
-        assert obj["end"] == 2.5
-        assert obj["end"] > obj["start"]
+    def test_last_segment_ends_with_the_audio(self, capsys):
+        """The segment flushed after the audio has the times of its utterance."""
+        run_streaming(
+            _FakeOnlineRecognizer("one", "", "tail"), _seconds(3), json_output=True,
+        )
+        obj = _json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert obj["start"] == 2.0
+        assert obj["end"] == 3.0
 

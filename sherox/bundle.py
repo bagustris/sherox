@@ -62,6 +62,7 @@ class OutputSpec:
     role: str   # label | probabilities | scores | value
     kind: str   # tensor | zipmap
     dtype: str
+    shape: Optional[tuple[Optional[int], ...]] = None   # if declared; None = dynamic axis
 
 
 @dataclass(frozen=True)
@@ -222,7 +223,31 @@ def _parse_classes(manifest: dict) -> tuple[tuple, tuple[str, ...]]:
     return tuple(ids), tuple(labels)
 
 
-def _parse_outputs(onnx: dict, task: str, class_ids: tuple) -> tuple[OutputSpec, ...]:
+def _parse_output_shape(
+    entry: dict, role: str, batch_size: Optional[int], class_ids: tuple, where: str
+) -> Optional[tuple[Optional[int], ...]]:
+    """Return the shape of a tensor output, which a manifest need not declare."""
+    shape = entry.get("shape")
+    if shape is None:
+        return None
+    if not isinstance(shape, list) or any(type(d) not in (int, type(None)) for d in shape):
+        raise ConfigError(f"Invalid bundle: 'shape' in {where} must list integers or null")
+    per_class = role in ("probabilities", "scores")
+    width = len(class_ids) if per_class else 1
+    if (
+        not (len(shape) == 2 or (len(shape) == 1 and not per_class))
+        or shape[0] not in (None, batch_size)
+        or shape[1:] not in ([], [None], [width])
+    ):
+        raise ConfigError(
+            f"Invalid bundle: shape {shape} in {where} does not match [batch, {width}]"
+        )
+    return tuple(shape)
+
+
+def _parse_outputs(
+    onnx: dict, task: str, batch_size: Optional[int], class_ids: tuple
+) -> tuple[OutputSpec, ...]:
     outputs = []
     for i, entry in enumerate(_get(onnx, "outputs", list, "manifest.onnx")):
         where = f"manifest.onnx.outputs[{i}]"
@@ -236,8 +261,12 @@ def _parse_outputs(onnx: dict, task: str, class_ids: tuple) -> tuple[OutputSpec,
         if kind == "zipmap" and (role not in ("probabilities", "scores")):
             raise ConfigError(f"Invalid bundle: {where} with role '{role}' cannot be a zipmap")
         outputs.append(
-            OutputSpec(_get(entry, "name", str, where), role, kind,
-                       _choice(entry, "dtype", dtypes, where))
+            OutputSpec(
+                _get(entry, "name", str, where), role, kind,
+                _choice(entry, "dtype", dtypes, where),
+                None if kind == "zipmap"
+                else _parse_output_shape(entry, role, batch_size, class_ids, where),
+            )
         )
     for what, values in (("names", [o.name for o in outputs]),
                          ("roles", [o.role for o in outputs])):
@@ -300,6 +329,12 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
 
     version = _check_version(manifest)
     task = _choice(manifest, "task", TASKS, "manifest.json")
+    target = _get({"target": "", **manifest}, "target", str, "manifest.json")
+    if (manifest.get("targets") or [target]) != [target]:
+        raise ConfigError(
+            f"Unsupported bundle: it has several targets ({manifest['targets']}). "
+            "Export one model per target."
+        )
 
     checksums = _get(manifest, "checksums", dict, "manifest.json")
     model_name, model_path = _artifact_path(root, manifest, "model")
@@ -327,7 +362,7 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
         raise ConfigError(
             f"Unsupported bundle: fixed batch size {shape[0]} (use a dynamic batch axis)"
         )
-    outputs = _parse_outputs(onnx, task, class_ids)
+    outputs = _parse_outputs(onnx, task, shape[0], class_ids)
 
     prediction = _get(manifest, "prediction", dict, "manifest.json")
     sources = ("label", "argmax") if task == "classification" else ("value",)
@@ -345,7 +380,7 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
     return BundleSpec(
         version=version,
         task=task,
-        target=str(manifest.get("target", "")),
+        target=target,
         model_type=str(manifest.get("model_type", "")),
         model_path=model_path,
         model_sha256=model_sha256,
@@ -429,7 +464,7 @@ def load_audio_spec(spec: BundleSpec) -> AudioSpec:
             f"openSMILE set '{features.get('set')}' is not available "
             f"(only {', '.join(AUDIO_FEATURE_SETS)})"
         )
-    if features.get("level") != "functionals":
+    if str(features.get("level")).lower() != "functionals":     # openSMILE: Functionals
         raise unsupported(
             f"feature level '{features.get('level')}' is not available (only 'functionals')"
         )
@@ -638,10 +673,10 @@ class OnnxBundle:
                 f"Graph input shape {graph_input.shape} does not match the declared "
                 f"[{spec.batch_size}, {len(spec.columns)}]"
             )
-        graph_outputs = {o.name: o.type for o in self._session.get_outputs()}
+        graph_outputs = {o.name: o for o in self._session.get_outputs()}
         for out in spec.outputs:
-            actual = graph_outputs.get(out.name)
-            if actual is None:
+            graph_output = graph_outputs.get(out.name)
+            if graph_output is None:
                 raise ConfigError(
                     f"Declared output '{out.name}' is not in the graph "
                     f"(graph outputs: {', '.join(graph_outputs)})"
@@ -650,10 +685,20 @@ class OnnxBundle:
             if out.kind == "zipmap":
                 key = "string" if isinstance(spec.class_ids[0], str) else "int64"
                 expected = f"seq(map({key},{expected}))"
-            if actual != expected:
+            if graph_output.type != expected:
                 raise ConfigError(
-                    f"Graph output '{out.name}' is {actual} but the manifest declares "
-                    f"{expected}"
+                    f"Graph output '{out.name}' is {graph_output.type} but the manifest "
+                    f"declares {expected}"
+                )
+            if out.shape is None or not graph_output.shape:     # not declared, or not known
+                continue
+            if len(out.shape) != len(graph_output.shape) or any(
+                isinstance(actual, int) and declared not in (None, actual)
+                for declared, actual in zip(out.shape, graph_output.shape)
+            ):
+                raise ConfigError(
+                    f"Graph output '{out.name}' has shape {graph_output.shape} but the "
+                    f"manifest declares {list(out.shape)}"
                 )
 
     def _prepare(self, rows: Any, columns: Sequence[str]) -> np.ndarray:

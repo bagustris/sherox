@@ -1,6 +1,5 @@
 import argparse
 import sys
-import tarfile
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +11,8 @@ import pytest
 import sherox.tts as tts_module
 from sherox import AudioError, ConfigError, SherpaError
 from sherox.config import TtsConfig
+
+from .test_utils import _make_archive
 
 
 # ---------------------------------------------------------------------------
@@ -206,47 +207,6 @@ class TestDownloadFile:
 
 
 # ---------------------------------------------------------------------------
-# _safe_tar_members
-# ---------------------------------------------------------------------------
-
-class TestSafeTarMembers:
-    def test_yields_safe_regular_file(self, tmp_path):
-        member = MagicMock()
-        member.isdev.return_value = False
-        member.name = "safe_file.txt"
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(tts_module._safe_tar_members(tf, tmp_path))
-        assert member in result
-
-    def test_skips_device_files(self, tmp_path):
-        member = MagicMock()
-        member.isdev.return_value = True
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(tts_module._safe_tar_members(tf, tmp_path))
-        assert result == []
-
-    def test_skips_path_traversal(self, tmp_path):
-        member = MagicMock()
-        member.isdev.return_value = False
-        member.name = "../etc/passwd"
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(tts_module._safe_tar_members(tf, tmp_path))
-        assert result == []
-
-    def test_yields_nested_safe_file(self, tmp_path):
-        member = MagicMock()
-        member.isdev.return_value = False
-        member.name = "subdir/model.onnx"
-        tf = MagicMock()
-        tf.getmembers.return_value = [member]
-        result = list(tts_module._safe_tar_members(tf, tmp_path))
-        assert member in result
-
-
-# ---------------------------------------------------------------------------
 # _ensure_model
 # ---------------------------------------------------------------------------
 
@@ -281,51 +241,30 @@ class TestEnsureModel:
 
     def test_downloads_and_extracts_when_missing(self, tmp_path):
         meta = tts_module._TTS_MODELS["ind"]
-        target = tmp_path / "models" / meta["extracted"]
 
         def fake_download(url, dest):
-            pass
+            _make_archive(dest, f"{meta['extracted']}/model.onnx")
 
-        def fake_tar_open(*args, **kwargs):
-            # Simulate extraction by creating the target directory
-            target.mkdir(parents=True, exist_ok=True)
-            ctx = MagicMock()
-            tf = MagicMock()
-            tf.getmembers.return_value = []
-            ctx.__enter__ = MagicMock(return_value=tf)
-            ctx.__exit__ = MagicMock(return_value=False)
-            return ctx
-
-        # Target does NOT exist before call — fake_tar_open creates it
-        with patch.object(tts_module, "_download_file", side_effect=fake_download), \
-             patch("tarfile.open", side_effect=fake_tar_open):
+        with patch.object(tts_module, "_download_file", side_effect=fake_download):
             result = tts_module._ensure_model("ind", None, tmp_path)
-        assert result == target
+        assert result == tmp_path / "models" / meta["extracted"]
+        assert (result / "model.onnx").is_file()
+        assert list((tmp_path / "models").iterdir()) == [result]
 
     def test_exits_when_extracted_dir_missing_after_extraction(self, tmp_path):
         def fake_download(url, dest):
-            pass
-
-        def fake_tar_open(*args, **kwargs):
-            ctx = MagicMock()
-            tf = MagicMock()
-            tf.getmembers.return_value = []
-            ctx.__enter__ = MagicMock(return_value=tf)
-            ctx.__exit__ = MagicMock(return_value=False)
-            return ctx
+            _make_archive(dest, "other/model.onnx")
 
         with patch.object(tts_module, "_download_file", side_effect=fake_download), \
-             patch("tarfile.open", side_effect=fake_tar_open), \
-             pytest.raises(ConfigError):
+             pytest.raises(SherpaError):
             tts_module._ensure_model("ind", None, tmp_path)
 
     def test_exits_when_extraction_raises(self, tmp_path):
         def fake_download(url, dest):
-            pass
+            dest.write_bytes(b"corrupt archive")
 
         with patch.object(tts_module, "_download_file", side_effect=fake_download), \
-             patch("tarfile.open", side_effect=Exception("corrupt archive")), \
-             pytest.raises(ConfigError):
+             pytest.raises(SherpaError):
             tts_module._ensure_model("ind", None, tmp_path)
 
     def test_exits_for_non_sherpa_onnx_backend_with_auto_resolution(self, tmp_path):
@@ -340,12 +279,11 @@ class TestEnsureModel:
 
 class TestBuildTts:
     def test_builds_successfully(self, tmp_path):
-        meta = tts_module._TTS_MODELS["ind"]
+        meta = tts_module._TTS_MODELS["zho"]
         model_dir = tmp_path / meta["extracted"]
         model_dir.mkdir()
         (model_dir / meta["model"]).touch()
         (model_dir / meta["tokens"]).touch()
-        (model_dir / meta["data_dir"]).mkdir()
 
         mock_sherpa = MagicMock()
         mock_config = MagicMock()
@@ -354,7 +292,7 @@ class TestBuildTts:
         mock_tts = MagicMock()
         mock_sherpa.OfflineTts.return_value = mock_tts
 
-        cfg = TtsConfig(language="ind", model_dir=str(model_dir))
+        cfg = TtsConfig(language="zho", model_dir=str(model_dir))
         with patch.dict("sys.modules", {"sherpa_onnx": mock_sherpa}):
             result = tts_module.build_tts(cfg, tmp_path)
         assert result.backend == "sherpa_onnx"
@@ -388,22 +326,55 @@ class TestBuildTts:
             tts_module.build_tts(cfg, tmp_path)
 
     def test_exits_on_invalid_config(self, tmp_path):
-        meta = tts_module._TTS_MODELS["ind"]
+        meta = tts_module._TTS_MODELS["zho"]
         model_dir = tmp_path / meta["extracted"]
         model_dir.mkdir()
         (model_dir / meta["model"]).touch()
         (model_dir / meta["tokens"]).touch()
-        (model_dir / meta["data_dir"]).mkdir()
 
         mock_sherpa = MagicMock()
         mock_config = MagicMock()
         mock_config.validate.return_value = False
         mock_sherpa.OfflineTtsConfig.return_value = mock_config
 
-        cfg = TtsConfig(language="ind", model_dir=str(model_dir))
+        cfg = TtsConfig(language="zho", model_dir=str(model_dir))
         with patch.dict("sys.modules", {"sherpa_onnx": mock_sherpa}), \
              pytest.raises(ConfigError):
             tts_module.build_tts(cfg, tmp_path)
+
+    @pytest.mark.parametrize("lang", ["deu", "fra", "spa", "ind"])
+    def test_voices_without_phonemes_name_one_that_works(self, tmp_path, lang):
+        """sherpa-onnx 2.0 returns no samples for them; nothing is downloaded either."""
+        with patch.object(tts_module, "_download_file") as download, \
+             pytest.raises(ConfigError, match=f"--lang {lang}-supertonic"):
+            tts_module.build_tts(TtsConfig(language=lang), tmp_path)
+        download.assert_not_called()
+        assert tts_module._TTS_MODELS[f"{lang}-supertonic"]["backend"] == "supertonic"
+
+    @pytest.mark.parametrize("lang, folder, config", [
+        ("eng", "models", "OfflineTtsVitsModelConfig"),
+        ("eng-kitten", "models/kitten", "OfflineTtsKittenModelConfig"),
+    ])
+    def test_english_voices_get_dictionary_and_number_rules(self, tmp_path, lang, folder, config):
+        meta = tts_module._TTS_MODELS[lang]
+        (tmp_path / folder / meta["extracted"]).mkdir(parents=True)     # from an earlier version
+
+        def fake_download(url, dest):
+            if dest.suffix == ".txt":
+                dest.write_text("hello || h")
+            else:
+                _make_archive(dest, "english-tn/english_tn.fst")
+
+        sherpa = MagicMock()
+        with patch.dict("sys.modules", {"sherpa_onnx": sherpa}), \
+             patch.object(tts_module, "_download_file", side_effect=fake_download) as download:
+            tts_module.build_tts(TtsConfig(language=lang), tmp_path)
+            tts_module.build_tts(TtsConfig(language=lang), tmp_path)
+        assert download.call_count == 2         # the two files, once each
+        lexicon = getattr(sherpa, config).call_args.kwargs["lexicon"]
+        rules = sherpa.OfflineTtsConfig.call_args.kwargs["rule_fsts"]
+        assert Path(lexicon).read_text() == "hello || h"
+        assert Path(rules).is_file()
 
     def test_piper_plus_exits_when_model_dir_given(self, tmp_path):
         model_dir = tmp_path / "custom"
@@ -542,6 +513,29 @@ class TestSynthesiseToFile:
         assert samples.dtype == np.float32
         assert isinstance(mock_wave_open.call_args.args[0], tts_module.io.BytesIO)
         assert isinstance(mock_sf.read.call_args.args[0], tts_module.io.BytesIO)
+
+    @pytest.mark.parametrize("lang, hint", [
+        ("eng", "--lang eng-supertonic"), ("eng-kitten", "--lang eng-supertonic"),
+        ("zho", "voice knows no word of this text.$"),
+    ])
+    def test_no_samples_is_an_error_and_writes_no_file(self, tmp_path, lang, hint):
+        model = MagicMock()
+        model.generate.return_value = SimpleNamespace(samples=[], sample_rate=0)
+        tts = SimpleNamespace(backend="sherpa_onnx", model=model)
+        out = tmp_path / "out.wav"
+        with pytest.raises(AudioError, match=hint):
+            tts_module.synthesise_to_file(tts, "sherox", TtsConfig(language=lang, output=str(out)))
+        assert not out.exists()
+
+    def test_english_words_are_separated_from_quotes_and_dashes(self):
+        """The dictionary lookup drops “it’s” and man—my."""
+        model = MagicMock()
+        model.generate.return_value = SimpleNamespace(samples=[0.1], sample_rate=22050)
+        cfg = TtsConfig(language="en", no_save=True)
+        tts_module.synthesise_to_file(
+            SimpleNamespace(backend="sherpa_onnx", model=model), "A man—my uncle: “it’s (fine)”", cfg)
+        assert model.generate.call_args.kwargs["text"].split() == [
+            "A", "man,", "my", "uncle:", "it's", "fine"]
 
     def test_exits_for_unsupported_backend(self):
         tts = SimpleNamespace(backend="unsupported_backend")
@@ -808,7 +802,7 @@ class TestChineseTts:
         kwargs = vits_call.kwargs if vits_call.kwargs else dict(zip(
             ["model", "lexicon", "data_dir", "tokens"], vits_call.args
         ))
-        assert kwargs.get("data_dir", "NOT_SET") == "", (
+        assert kwargs.get("data_dir", "") == "", (
             "data_dir should be '' for zho (lexicon-based model)"
         )
         assert kwargs.get("lexicon", "") != "", "lexicon should be non-empty for zho"
@@ -988,6 +982,28 @@ class TestSupertonicTts:
         gen_config = call_args[0][1]
         assert gen_config.extra == {"lang": "ja"}
 
+    def test_kitten_model_is_loaded_once(self, tmp_path):
+        """Every call built its own OfflineTts, so tts_server's cache had no effect."""
+        meta = tts_module._TTS_MODELS["eng-kitten"]
+        model_dir = tmp_path / "models" / "kitten" / meta["extracted"]
+        model_dir.mkdir(parents=True)
+        sherpa = MagicMock()
+        generate = sherpa.OfflineTts.return_value.generate
+        generate.return_value = MagicMock(samples=[0.5, -0.5], sample_rate=24000)
+        cfg = TtsConfig(language="eng-kitten", speaker_id=3, speed=1.5, no_save=True)
+        with patch.dict("sys.modules", {"sherpa_onnx": sherpa}), \
+             patch.object(tts_module, "_english_frontend", return_value=("words.txt", "tn.fst")):
+            tts = tts_module.build_tts(cfg, tmp_path)
+            for text in ("Hello", "again"):
+                samples, sample_rate = tts_module.synthesise_to_file(tts, text, cfg)
+        sherpa.OfflineTts.assert_called_once()
+        assert sherpa.OfflineTtsKittenModelConfig.call_args.kwargs == {
+            "model": str(model_dir / "model.int8.onnx"), "voices": str(model_dir / "voices.bin"),
+            "tokens": str(model_dir / "tokens.txt"), "lexicon": "words.txt"}
+        assert [c.kwargs for c in generate.call_args_list] == [
+            {"text": "Hello", "sid": 3, "speed": 1.5}, {"text": "again", "sid": 3, "speed": 1.5}]
+        assert (samples.tolist(), sample_rate) == ([0.5, -0.5], 24000)
+
     def test_split_sentences(self):
         assert tts_module._split_sentences("こんにちは。今日はいい天気ですね。") == [
             "こんにちは。", "今日はいい天気ですね。",
@@ -999,6 +1015,19 @@ class TestSupertonicTts:
         assert tts_module._split_sentences("hello world") == ["hello world"]
         # Trailing punctuation with nothing after shouldn't produce an empty segment.
         assert tts_module._split_sentences("Only one sentence!") == ["Only one sentence!"]
+
+    @pytest.mark.parametrize("text, sentences", [
+        ("Pi is 3.14 today.", ["Pi is 3.14 today."]),
+        ("Go to example.com now.", ["Go to example.com now."]),
+        ("Version 2.0 costs $4.99. Buy it!", ["Version 2.0 costs $4.99.", "Buy it!"]),
+        ("Wait... really?! Yes.\nNo.", ["Wait...", "really?!", "Yes.", "No."]),
+        ("え！？本当。。。そう", ["え！？", "本当。。。", "そう"]),
+        # Japanese often has narrow ? and !, without a space after them.
+        ("元気?今日は3.5度です!寒い", ["元気?", "今日は3.5度です!", "寒い"]),
+    ])
+    def test_split_only_at_the_end_of_sentences(self, text, sentences):
+        """Numbers, addresses and ... were synthesised in pieces, with pauses."""
+        assert tts_module._split_sentences(text) == sentences
 
     def test_trim_silence_removes_only_leading_and_trailing(self):
         silence = np.zeros(20, dtype=np.float32)

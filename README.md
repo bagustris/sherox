@@ -75,9 +75,9 @@ sherox.asr --wav path/to/audio.wav
 ```
 
 > [!NOTE]
-> WAV files must be **mono, 16-bit, 16 kHz**. Convert with:
+> WAV, FLAC, OGG and MP3 files of any sample rate work: audio is resampled to 16 kHz, and several channels are mixed to mono. The same goes for `sherox.segment`, `sherox.align`, `sherox.sid`, `sherox.lid`, `sherox.kws`, `sherox.wake` and the ASR servers. If each speaker is on a channel of their own, extract the channels first. Convert other formats, such as M4A or video, with:
 > ```bash
-> ffmpeg -i input.wav -ar 16000 -ac 1 output.wav
+> ffmpeg -i input.m4a output.wav
 > ```
 
 The default English Parakeet int8 model is downloaded automatically on first run.
@@ -133,7 +133,7 @@ sherox.sid --enroll alice ref1.wav ref2.wav
 
 Both modes append entries to `speakers.txt` (default, created if absent). Duplicate `name+path` pairs are silently skipped. Multiple WAV files for the same speaker are averaged into a single embedding.
 
-The speaker file format (one `name /path/wav` per line):
+The speaker file format (one `name /path/wav` per line; a name with spaces needs a tab before the path):
 
 ```
 alice /path/to/alice_mic_enroll_001.wav
@@ -204,7 +204,7 @@ See [ASR_MODEL.md](ASR_MODEL.md) for the complete supported ASR model catalog, g
                         VAD type for offline segmentation (default: silero)
 --ten-vad-model {ten-vad.onnx,ten-vad.int8.onnx}
                         Ten-VAD model variant (default: ten-vad.int8.onnx)
---listening             Show a live RMS energy bar for mic level calibration
+--no-mic-level          Do not show the RMS energy bar during microphone capture
 --diarization           Enable speaker diarization with colour-coded output
 --speaker-tag           Prefix each diarized line with [Speaker N] (requires --diarization)
 --num-speakers N        Number of speakers (-1 = auto-detect, default: -1)
@@ -227,7 +227,7 @@ See [ASR_MODEL.md](ASR_MODEL.md) for the complete supported ASR model catalog, g
 --model PATH             Speaker embedding ONNX model
                            (default: models/nemo_en_titanet_large.onnx; auto-downloaded)
 --threshold FLOAT        Cosine similarity threshold for a match (default: 0.6)
---sample-rate INT        Expected sample rate for WAV input (default: 16000)
+--sample-rate INT        Unused: audio files are resampled to 16000 Hz
 --capture-rate HZ        Microphone capture rate (default: 16000)
 --chunk-size FLOAT       Mic audio chunk size in seconds (default: 0.1)
 --threads INT            CPU thread count for ONNX runtime (default: 4)
@@ -240,7 +240,7 @@ See [ASR_MODEL.md](ASR_MODEL.md) for the complete supported ASR model catalog, g
 --file PATH             Read text from a file
 --lang LANG             ISO 639-3 language code (default: eng)
                         eng = English (Sherpa-ONNX Piper VITS)
-                        ind = Indonesian (Sherpa-ONNX Piper VITS)
+                        ind-supertonic = Indonesian (Supertonic-3)
                         jpn = Japanese (Piper Plus Tsukuyomi)
 --model-dir PATH        Custom Sherpa-ONNX TTS model directory
                         (not used for the built-in Japanese Piper Plus backend)
@@ -283,7 +283,7 @@ sherox.asr --mic --offline --diarization --num-speakers 3 --output meeting.txt
 
 ```bash
 # Transcribe Japanese audio
-sherox.asr --wav japanese_speech.wav --offline --language ja --model-type zipformer2
+sherox.asr --wav japanese_speech.wav --language ja
 
 # Transcribe German audio  
 sherox.asr --wav german_speech.wav --offline --language de --model-type nemo_ctc
@@ -331,7 +331,7 @@ sherox.wake --mic --model models/my_wake_word.onnx
 - **Solution**: Reduce `--threads` parameter, use a smaller model, or enable GPU support with `--device cuda`.
 
 **Problem**: Poor transcription accuracy
-- **Solution**: Ensure audio is mono, 16kHz WAV format. Use `--offline` mode for better accuracy on files. Try different model types.
+- **Solution**: Use `--offline` mode for better accuracy on files. Try different model types.
 
 **Problem**: Segmentation issues with silence detection
 - **Solution**: Adjust VAD parameters with `--vad-model` and experiment with different segmentation thresholds.
@@ -341,17 +341,16 @@ sherox.wake --mic --model models/my_wake_word.onnx
 1. **Use smaller models for real-time**: `parakeet-tdt-0.6b-v2-int8` is optimized for CPU
 2. **Batch process files**: Use `--offline` mode for better accuracy on pre-recorded audio
 3. **Adjust thread count**: Set `--threads` based on your CPU cores (typically 2-4x physical cores)
-4. **Use appropriate sample rates**: Ensure audio matches model expectations (usually 16kHz)
 
 ### Model Selection Guide
 
 | Use Case | Recommended Model | Speed | Accuracy |
 |----------|------------------|-------|----------|
-| Real-time English | `parakeet-tdt-0.6b-v2-int8` | Fast | Good |
-| Offline English | `whisper-large-v3` | Slow | Excellent |
-| Japanese | `reazon-ja` | Medium | Good |
-| Multilingual | `whisper-turbo` | Fast | Good |
-| German | `nemo_ctc` (de) | Fast | Good |
+| Real-time English | `parakeet-tdt-0.6b-v2-int8` (default) | Fast | Good |
+| Offline English | `--model-type whisper --model-dir models/sherpa-onnx-whisper-large-v3` | Slow | Excellent |
+| Japanese | `--model-type reazonspeech-ja` | Medium | Good |
+| Multilingual | `--model-type whisper --model-dir models/sherpa-onnx-whisper-turbo` | Fast | Good |
+| German | `--language de --offline` | Fast | Good |
 
 ### `sherox.kws`
 
@@ -359,7 +358,8 @@ sherox.wake --mic --model models/my_wake_word.onnx
 --mic                    Stream from microphone
 --wav PATH               Spot keywords in a WAV file
 --keywords LIST          Comma-separated keyword phrases (required, or --keywords-file)
---keywords-file PATH     Plain-text file with one keyword per line (required, or --keywords)
+--keywords-file PATH     Plain-text file with one keyword per line (required, or --keywords);
+                           may also contain the tokens of the model
 --model-dir PATH         Custom KWS model directory
                            (default: auto-download zipformer-gigaspeech-3.3M)
 --sample-rate INT        Model input sample rate (default: 16000)
@@ -371,6 +371,9 @@ sherox.wake --mic --model models/my_wake_word.onnx
 --keywords-threshold FLOAT
                          Trigger threshold; higher = stricter (default: 0.25)
 ```
+
+Requires the optional extra: `pip install 'sherox[kws]'` (spells the keywords with
+the model's tokens).
 
 ### `sherox.wake`
 
@@ -399,18 +402,20 @@ Model paths must point to `.onnx` files. Relative names are also searched under 
 
 ```
 --mic                    Stream from microphone
---wav PATH               Identify language in a WAV file
+--wav PATH [PATH ...]    Identify the language of WAV files
+--json                   With --wav, print a JSON line per file:
+                           {"file": "a.wav", "language": "en", "name": "English"}
 --size {tiny,base,small,medium}
                          Whisper variant (default: tiny)
 --encoder PATH           Custom Whisper encoder .onnx (overrides --size)
 --decoder PATH           Custom Whisper decoder .onnx (overrides --size)
---sample-rate INT        Expected WAV sample rate (default: 16000)
+--sample-rate INT        Unused: audio files are resampled to 16000 Hz
 --capture-rate HZ        Microphone capture rate (default: 16000)
 --chunk-size FLOAT       Mic audio chunk size in seconds (default: 0.1)
 --threads INT            CPU thread count for ONNX runtime (default: 4)
 --provider {cpu,cuda,coreml}
                          ONNX Runtime execution provider (default: cpu)
---listening              Show RMS energy bar for mic level calibration
+--no-mic-level           Do not show the RMS energy bar during microphone capture
 ```
 
 ### `sherox.segment`
@@ -429,7 +434,9 @@ Model paths must point to `.onnx` files. Relative names are also searched under 
 --capture-rate HZ        Microphone capture rate (default: 16000)
 --threads INT            CPU thread count for ONNX runtime (default: 4)
 --output-dir DIR         Save segments as WAV files into this directory
---listening              Show RMS energy bar for mic level calibration
+--csv PATH               With --wav, write the segments as a CSV table (file, start, end),
+                           e.g. for sherox.predict --segments
+--no-mic-level           Do not show the RMS energy bar during microphone capture
 ```
 
 ### `sherox.align`
@@ -446,7 +453,7 @@ sherox.align --wav audio.wav --transcript transcript.txt \
 ```
 
 ```
---wav PATH               Audio file, mono (required)
+--wav PATH               Audio file (required)
 --transcript PATH        UTF-8 text file with the transcript (required)
 --language CODE          Transcript language (default: en; default models: en, id, ja)
 --pretokenized           Japanese: transcript words are already space-separated
@@ -522,7 +529,7 @@ curl localhost:8300/predict/audio -F file=@a.wav
 --model-dir PATH         Path to model directory (auto-selected if omitted)
 --model-type TYPE        Model architecture hint (blank = auto-detect)
 --offline                Use VAD-segmented offline pipeline
---sample-rate HZ         Expected audio sample rate (default: 16000)
+--sample-rate HZ         Sample rate of the PCM sent to /ws (default: 16000)
 --threads INT            CPU thread count for ONNX runtime (default: 4)
 --language LANG          Language code for Whisper/SenseVoice/Cohere (default: en)
 --vad-model {silero,ten-vad}
@@ -610,6 +617,9 @@ sherox.kws --wav recording.wav --keywords-file keywords.txt
 # Identify language in an audio file
 sherox.lid --wav unknown_language.wav
 
+# Several files, one JSON line each
+sherox.lid --wav a.wav b.wav --json
+
 # Real-time language identification
 sherox.lid --mic
 ```
@@ -622,6 +632,10 @@ sherox.segment --mic --output-dir segments/
 
 # Segment a pre-recorded file
 sherox.segment --wav interview.wav --output-dir interview_segments/
+
+# Write the times as a table and predict once per segment
+sherox.segment --wav interview.wav --csv segments.csv
+sherox.predict --model-dir ./bundle --segments segments.csv
 ```
 
 ### HTTP Server Mode
@@ -631,7 +645,7 @@ sherox.segment --wav interview.wav --output-dir interview_segments/
 sherox.server --host 0.0.0.0 --port 8000
 
 # Server with custom model and language
-sherox.server --model-type whisper-turbo --language ja --port 8080
+sherox.server --model-type whisper --model-dir models/sherpa-onnx-whisper-turbo --language ja --port 8080
 ```
 
 ## Integration Examples
@@ -639,28 +653,25 @@ sherox.server --model-type whisper-turbo --language ja --port 8080
 ### Python API for Custom Workflows
 
 ```python
-from sherox.asr_engine import build_recognizer
-from sherox.audio import read_wav
+from sherox.asr_engine import transcribe_buffer
+from sherox.audio import load_audio
+from sherox.config import Config
 
-# Build recognizer
-recognizer = build_recognizer(
+# The model directory must exist: `sherox.asr` downloads the default models on first use.
+config = Config(
     model_dir="models/parakeet-tdt-0.6b-v2-int8",
-    model_type="transducer",
-    sample_rate=16000,
+    model_type="nemo_transducer",
+    offline=True,
 )
-
-# Process audio file
-for chunk in read_wav("audio.wav", target_sr=16000, chunk_size=0.1):
-    recognizer.accept_waveform(chunk)
-    if recognizer.is_endpoint():
-        result = recognizer.get_result()
-        print(f"Transcript: {result.text}")
+result = transcribe_buffer(config, load_audio("audio.wav"), 16000)
+print(result.text)
+print(list(zip(result.tokens, result.timestamps)))
 ```
 
 ### Combining Multiple Sherox Features
 
 ```bash
 # Workflow: Identify language → Transcribe with appropriate model
-LANG=$(sherox.lid --wav audio.wav --output json | jq -r '.language')
-sherox.asr --wav audio.wav --language "$LANG" --offline
+language=$(sherox.lid --wav audio.wav --json | jq -r '.language')
+sherox.asr --wav audio.wav --language "$language" --offline
 ```

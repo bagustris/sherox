@@ -7,6 +7,9 @@ Usage:
     # Identify language in a WAV file:
     sherox.lid --wav audio.wav
 
+    # Several files, as JSON lines for scripts:
+    sherox.lid --wav a.wav b.wav --json
+
     # Continuously identify language from microphone (VAD-segmented):
     sherox.lid --mic
 
@@ -24,8 +27,7 @@ auto-downloaded on first run).
 from __future__ import annotations
 
 import argparse
-import sys
-import tarfile
+import json
 from pathlib import Path
 from typing import Tuple
 
@@ -34,16 +36,18 @@ from rich.console import Console
 from rich.markup import escape
 
 from . import ConfigError
-from .asr_engine import _require_sherpa_onnx, build_vad
-from .audio import mic_stream
+from .asr_engine import MIN_DECODE_S, _require_sherpa_onnx, build_vad
+from .audio import SAMPLE_RATE, load_audio, mic_stream, probe_audio, resample_stream
 from .config import Config as _AsrConfig, LidConfig
 from .utils import download_file as _download_file
 from .utils import render_mic_level as _render_mic_level
+from .utils import clear_line, extract_archive, print_errors
 from .utils import run_cli as _run_cli
-from .utils import safe_tar_members as _safe_tar_members
 
 _console = Console()
 _err_console = Console(stderr=True)
+# With --json, info messages go to stderr so that stdout carries only JSON lines.
+_json_mode: bool = False
 
 _PREFIX = "  "
 
@@ -109,7 +113,8 @@ def _format_language(code: str) -> str:
 
 
 def _info(msg: str) -> None:
-    _console.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
+    dest = _err_console if _json_mode else _console
+    dest.print(f"[bold green]\\[info][/bold green] {escape(msg)}")
 
 
 def _error(msg: str) -> None:
@@ -147,19 +152,10 @@ def _resolve_model(cfg: LidConfig, project_dir: Path) -> Tuple[str, str]:
     models_root.mkdir(parents=True, exist_ok=True)
     archive = models_root / f"sherpa-onnx-whisper-{cfg.size}.tar.bz2"
     _info(f"Whisper-{cfg.size} LID model not found. Downloading…")
-    _download_file(_MODEL_URL_TEMPLATE.format(size=cfg.size), archive)
+    _download_file(_MODEL_URL_TEMPLATE.format(size=cfg.size), archive, to_stderr=_json_mode)
 
     _info("Extracting…")
-    try:
-        with tarfile.open(archive, "r:bz2") as tf:
-            if sys.version_info >= (3, 12):
-                tf.extractall(models_root, filter="data")
-            else:  # pragma: no cover
-                tf.extractall(models_root, members=_safe_tar_members(tf, models_root))
-    except Exception as exc:  # noqa: BLE001
-        _error(f"Extraction failed: {exc}")
-
-    archive.unlink(missing_ok=True)
+    extract_archive(archive, target_dir.name, target_dir)
 
     if not encoder_path.is_file() or not decoder_path.is_file():
         _error(
@@ -182,12 +178,8 @@ def _validate_vad(project_dir: Path) -> str:
 
 def _load_wav_flat(path: str) -> Tuple[np.ndarray, int]:
     """Load an audio file and return (float32 mono samples, sample_rate)."""
-    try:
-        import soundfile as sf  # noqa: PLC0415
-    except ImportError as exc:  # pragma: no cover
-        raise RuntimeError("soundfile is required. pip install soundfile") from exc
-    data, sr = sf.read(path, always_2d=True, dtype="float32")
-    return np.ascontiguousarray(data[:, 0]), sr
+    with print_errors():
+        return load_audio(path, info=_info), SAMPLE_RATE
 
 
 def _build_slid(cfg: LidConfig):
@@ -205,6 +197,8 @@ def _build_slid(cfg: LidConfig):
 
 
 def _identify(slid, samples: np.ndarray, sample_rate: int) -> str:
+    if len(samples) < MIN_DECODE_S * sample_rate:
+        return "unknown"        # a few samples crash sherpa-onnx
     stream = slid.create_stream()
     stream.accept_waveform(sample_rate=sample_rate, waveform=samples)
     lang = slid.compute(stream)
@@ -227,10 +221,15 @@ def _render(lang: str) -> str:
 def run_wav(cfg: LidConfig) -> None:
     slid = _build_slid(cfg)
 
-    _info(f"Processing: {cfg.wav}\n")
-    samples, sr = _load_wav_flat(cfg.wav)
-    lang = _identify(slid, samples, sr)
-    _console.print(_render(lang))
+    for wav in cfg.wavs or [cfg.wav]:
+        _info(f"Processing: {wav}\n")
+        samples, sr = _load_wav_flat(wav)
+        lang = _identify(slid, samples, sr)
+        if cfg.json_output:
+            line = {"file": wav, "language": lang, "name": language_name(lang)}
+            print(json.dumps(line, ensure_ascii=False), flush=True)
+        else:
+            _console.print(_render(lang))
 
 
 def run_mic(cfg: LidConfig) -> None:
@@ -239,18 +238,20 @@ def run_mic(cfg: LidConfig) -> None:
     asr_cfg = _AsrConfig(
         vad_model=cfg.vad_model,
         vad_type="silero",
-        sample_rate=cfg.capture_rate,
+        sample_rate=SAMPLE_RATE,
         num_threads=cfg.num_threads,
     )
     vad = build_vad(asr_cfg)
 
     def _process(samples: np.ndarray) -> None:
-        lang = _identify(slid, samples, cfg.capture_rate)
-        sys.stdout.write(f"\r{' ' * 44}\r")
-        sys.stdout.flush()
+        lang = _identify(slid, samples, SAMPLE_RATE)
+        clear_line()
         _console.print(_render(lang))
 
-    audio = mic_stream(capture_rate=cfg.capture_rate, chunk_size=cfg.chunk_size)
+    audio = resample_stream(
+        mic_stream(capture_rate=cfg.capture_rate, chunk_size=cfg.chunk_size),
+        cfg.capture_rate, SAMPLE_RATE,
+    )
     _info("Listening on microphone — press Ctrl+C to stop.\n")
 
     try:
@@ -285,7 +286,9 @@ def parse_args() -> argparse.Namespace:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--mic", action="store_true", help="Stream from microphone")
-    mode.add_argument("--wav", metavar="PATH", help="Identify language in a WAV file")
+    mode.add_argument(
+        "--wav", nargs="+", metavar="PATH", help="Identify the language of WAV file(s)"
+    )
 
     parser.add_argument(
         "--size",
@@ -307,7 +310,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--sample-rate", type=int, default=16000,
-        help="Expected sample rate for WAV input (Hz)",
+        help="Unused: audio files are resampled to 16000 Hz",
     )
     parser.add_argument(
         "--capture-rate", type=int, default=16000, metavar="HZ",
@@ -327,6 +330,10 @@ def parse_args() -> argparse.Namespace:
         help="ONNX Runtime execution provider",
     )
     parser.add_argument(
+        "--json", action="store_true", dest="json_output",
+        help="With --wav, print one JSON line per file to stdout and messages to stderr",
+    )
+    parser.add_argument(
         "--no-mic-level", action="store_true",
         help="Suppress the live RMS energy bar during microphone capture",
     )
@@ -341,8 +348,16 @@ def _main_impl() -> None:
     args = parse_args()
     project_dir = Path(__file__).resolve().parent.parent
 
+    global _json_mode
+    _json_mode = args.json_output
+
     if bool(args.encoder) ^ bool(args.decoder):
         _error("--encoder and --decoder must be provided together.")
+    if args.json_output and args.mic:
+        _error("--json needs --wav.")
+    for wav in args.wav or []:              # before a download or the first result
+        with print_errors():
+            probe_audio(wav, lambda _: None)
 
     cfg = LidConfig(
         encoder=args.encoder,
@@ -353,7 +368,8 @@ def _main_impl() -> None:
         sample_rate=args.sample_rate,
         capture_rate=args.capture_rate,
         chunk_size=args.chunk_size,
-        wav=args.wav or "",
+        wavs=args.wav or [],
+        json_output=args.json_output,
         show_mic_level=not args.no_mic_level,
     )
 

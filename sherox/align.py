@@ -38,11 +38,10 @@ import unicodedata
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
 from rich.console import Console
 from rich.text import Text
 
-from . import AlignmentError, AudioError, ConfigError, SherpaError
+from . import AlignmentError, ConfigError, SherpaError
 from .alignment import (
     UNIT_TYPES,
     AlignmentResult,
@@ -53,10 +52,9 @@ from .alignment import (
     split_words,
 )
 from .alignment import japanese
-from .audio import read_wav
+from .audio import SAMPLE_RATE, load_audio
 from .utils import run_cli as _run_cli, write_stdout, write_text_atomic
 
-_SAMPLE_RATE = 16000
 # No markup: messages contain transcript words and "sherox[align]".
 _err_console = Console(stderr=True, highlight=False, markup=False)
 
@@ -83,7 +81,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         description="Word-level forced alignment of a transcript to audio",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--wav", required=True, metavar="PATH", help="Audio file (mono)")
+    parser.add_argument("--wav", required=True, metavar="PATH", help="Audio file")
     parser.add_argument(
         "--transcript", required=True, metavar="PATH",
         help="UTF-8 text file with the transcript of the audio",
@@ -130,19 +128,6 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def load_audio(path: str) -> np.ndarray:
-    """Load ``path`` as mono float32 at 16 kHz."""
-    if not Path(path).is_file():
-        _error(f"Audio file not found: {path}", AudioError)
-    try:
-        chunks = list(read_wav(path, target_sr=_SAMPLE_RATE, chunk_size=10.0))
-    except Exception as exc:  # noqa: BLE001 - soundfile/format/mono errors
-        _error(f"Could not read audio '{path}': {exc}", AudioError)
-    if not chunks:
-        _error(f"Audio file is empty: {path}", AudioError)
-    return np.concatenate(chunks).astype(np.float32)
-
-
 def load_transcript(path: str, unwrap_japanese: bool = False) -> str:
     """Read a transcript, with whitespace normalised to single spaces.
 
@@ -176,7 +161,7 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
         _error(f"--units mora is only available for Japanese, not '{args.language}'")
     segment = is_japanese and not args.pretokenized
     transcript = load_transcript(args.transcript, unwrap_japanese=segment)
-    audio = load_audio(args.wav)
+    audio = load_audio(args.wav, info=_info)
     words = japanese.segment(transcript) if segment else split_words(transcript)
     if is_japanese and not args.model_dir:
         japanese.check_dictionary(words)      # before the default model is downloaded
@@ -188,14 +173,14 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
         num_threads=args.threads,
         language=args.language,
     )
-    _info(f"Aligning {len(words)} words ({audio.size / _SAMPLE_RATE:.1f}s) "
+    _info(f"Aligning {len(words)} words ({audio.size / SAMPLE_RATE:.1f}s) "
           f"with backend '{backend.name}' on {args.device}…")
     if args.units or check:
         detailed = backend.align_detailed(
-            audio, _SAMPLE_RATE, words, args.language, units=args.units, diagnostics=check)
+            audio, SAMPLE_RATE, words, args.language, units=args.units, diagnostics=check)
     else:
         detailed = DetailedAlignment(
-            backend.align(audio, _SAMPLE_RATE, words, args.language))
+            backend.align(audio, SAMPLE_RATE, words, args.language))
     if len(detailed.words) != len(words):  # backend contract violation
         raise AlignmentError(
             f"Backend returned {len(detailed.words)} words for {len(words)} input words"
@@ -205,8 +190,8 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
         backend=backend.name,
         model=backend.model_name,
         audio_path=str(args.wav),
-        duration=audio.size / _SAMPLE_RATE,
-        sample_rate=_SAMPLE_RATE,
+        duration=audio.size / SAMPLE_RATE,
+        sample_rate=SAMPLE_RATE,
         transcript=transcript,
         words=detailed.words,
         units=detailed.units,

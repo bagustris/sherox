@@ -5,40 +5,40 @@ Usage:
     sherox.tts --text "Hello, how are you today?"
 
     # Synthesise Indonesian:
-    sherox.tts --text "Selamat pagi, apa kabar?" --lang ind
+    sherox.tts --text "Selamat pagi, apa kabar?" --lang ind-supertonic
 
     # Synthesise Chinese (Mandarin, 8 kHz VITS, plain Chinese text):
     sherox.tts --text "你好，今天天气不错。" --lang zho
 
     # Synthesise German:
-    sherox.tts --text "Guten Morgen, wie geht es Ihnen?" --lang deu
+    sherox.tts --text "Guten Morgen, wie geht es Ihnen?" --lang deu-supertonic
 
     # Synthesise French:
-    sherox.tts --text "Bonjour, comment allez-vous?" --lang fra
+    sherox.tts --text "Bonjour, comment allez-vous?" --lang fra-supertonic
 
     # Synthesise Spanish:
-    sherox.tts --text "Hola, ¿cómo estás hoy?" --lang spa
+    sherox.tts --text "Hola, ¿cómo estás hoy?" --lang spa-supertonic
 
     # Synthesise Japanese with Piper Plus:
     sherox.tts --text "こんにちは、今日は良い天気ですね。" --lang jpn
 
     # Read from file:
-    sherox.tts --file input.txt --lang ind
+    sherox.tts --file input.txt --lang ind-supertonic
 
     # Read from stdin:
-    echo "Halo dunia" | sherox.tts --lang ind
+    echo "Halo dunia" | sherox.tts --lang ind-supertonic
 
     # Save to a specific output file:
-    sherox.tts --text "Halo" --output halo.wav
+    sherox.tts --text "Hello" --output hello.wav
 
     # Play through the system speaker (requires sounddevice):
-    sherox.tts --text "Halo" --play
+    sherox.tts --text "Hello" --play
 
     # Play without saving a WAV file:
-    sherox.tts --text "Halo" --play --no-save
+    sherox.tts --text "Hello" --play --no-save
 
     # Control speech speed:
-    sherox.tts --text "Halo" --speed 0.85
+    sherox.tts --text "Hello" --speed 0.85
 
     # Synthesise English with Kitten TTS (quantized, 24 kHz):
     sherox.tts --text "Hello, how are you today?" --lang eng-kitten
@@ -62,7 +62,8 @@ Supported languages (ISO 639-3 code → model):
     fra           French       — vits-piper-fr_FR-upmc-medium       (22050 Hz, 1 speaker)
     spa           Spanish      — vits-piper-es_ES-mls_10246-medium  (22050 Hz, 1 speaker)
     ind           Indonesian   — vits-piper-id_ID-news_tts-medium   (22050 Hz, 1 speaker)
-    ind-supertonic Indonesian   — Supertonic-3 (44100 Hz, 10 speakers)
+    eng-supertonic, deu-supertonic, fra-supertonic, spa-supertonic, ind-supertonic
+                                — the same languages with Supertonic-3 (44100 Hz, 10 speakers)
     zho           Chinese      — vits-icefall-zh-aishell3           (8 kHz, 174 speakers)
     jpn           Japanese     — piper-plus tsukuyomi               (22050 Hz, 1 speaker)
     jpn-supertonic Japanese     — Supertonic-3 (44100 Hz, 10 speakers)
@@ -128,6 +129,12 @@ Language aliases (short forms also accepted):
     vi                          → vie
 
 Notes:
+    deu, fra, spa and ind make no sound with sherpa-onnx 2.0 or newer, which sherox
+    needs, and stop with an error. Use the voices with -supertonic instead.
+
+    eng and eng-kitten leave out words that their pronunciation dictionary lacks, such
+    as rare names. eng-supertonic reads every word.
+
     Chinese (zho): input must be plain Simplified Chinese text; numbers and mixed
     scripts may not normalise well. Use 8 kHz output; quality is acceptable for
     voice assistants and dev/test use.
@@ -142,7 +149,6 @@ import argparse
 import io
 import re
 import sys
-import tarfile
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -156,7 +162,8 @@ from . import AudioError, ConfigError
 from .config import TtsConfig
 from .utils import download_file as _download_file
 from .utils import run_cli as _run_cli
-from .utils import safe_tar_members as _safe_tar_members
+from .utils import extract_archive as _extract_archive
+from .utils import print_errors
 
 sf = SimpleNamespace(write=None)
 piper_runtime = None
@@ -165,6 +172,9 @@ _console = Console()
 _err_console = Console(stderr=True)
 
 # ── Model registry (ISO 639-3 → model metadata) ──────────────────────────────
+# The Piper and Kitten voices need phonemes. sherpa-onnx got them from espeak-ng, which
+# it removed in 2.0. "english": True marks the voices that use the dictionary and the
+# number rules its authors publish instead; "silent": True those without a replacement.
 
 _TTS_MODELS: dict[str, dict] = {
     "eng": {
@@ -177,7 +187,7 @@ _TTS_MODELS: dict[str, dict] = {
         "extracted": "vits-piper-en_US-amy-medium",
         "model": "en_US-amy-medium.onnx",
         "tokens": "tokens.txt",
-        "data_dir": "espeak-ng-data",
+        "english": True,
         "sample_rate": 22050,
         "description": "English US (Piper VITS, Amy, medium quality)",
     },
@@ -191,9 +201,9 @@ _TTS_MODELS: dict[str, dict] = {
         "extracted": "vits-piper-de_DE-thorsten-medium",
         "model": "de_DE-thorsten-medium.onnx",
         "tokens": "tokens.txt",
-        "data_dir": "espeak-ng-data",
+        "silent": True,
         "sample_rate": 22050,
-        "description": "German (Piper VITS, Thorsten, medium quality)",
+        "description": "German (Piper VITS, Thorsten, medium quality; no sound with sherpa-onnx 2.0, use deu-supertonic)",
     },
     "fra": {
         "backend": "sherpa_onnx",
@@ -205,9 +215,9 @@ _TTS_MODELS: dict[str, dict] = {
         "extracted": "vits-piper-fr_FR-upmc-medium",
         "model": "fr_FR-upmc-medium.onnx",
         "tokens": "tokens.txt",
-        "data_dir": "espeak-ng-data",
+        "silent": True,
         "sample_rate": 22050,
-        "description": "French (Piper VITS, UPMC, medium quality)",
+        "description": "French (Piper VITS, UPMC, medium quality; no sound with sherpa-onnx 2.0, use fra-supertonic)",
     },
     "spa": {
         "backend": "sherpa_onnx",
@@ -219,9 +229,9 @@ _TTS_MODELS: dict[str, dict] = {
         "extracted": "vits-piper-es_ES-mls_10246-medium",
         "model": "es_ES-mls_10246-medium.onnx",
         "tokens": "tokens.txt",
-        "data_dir": "espeak-ng-data",
+        "silent": True,
         "sample_rate": 22050,
-        "description": "Spanish (Piper VITS, MLS, medium quality)",
+        "description": "Spanish (Piper VITS, MLS, medium quality; no sound with sherpa-onnx 2.0, use spa-supertonic)",
     },
     "ind": {
         "backend": "sherpa_onnx",
@@ -233,9 +243,9 @@ _TTS_MODELS: dict[str, dict] = {
         "extracted": "vits-piper-id_ID-news_tts-medium",
         "model": "id_ID-news_tts-medium.onnx",
         "tokens": "tokens.txt",
-        "data_dir": "espeak-ng-data",
+        "silent": True,
         "sample_rate": 22050,
-        "description": "Indonesian (Piper VITS, medium quality)",
+        "description": "Indonesian (Piper VITS, medium quality; no sound with sherpa-onnx 2.0, use ind-supertonic)",
     },
     "zho": {
         # Chinese Mandarin — VITS with AiShell3 corpus (174 speakers, 8 kHz).
@@ -261,9 +271,7 @@ _TTS_MODELS: dict[str, dict] = {
         "model": "model.onnx",
         "tokens": "tokens.txt",
         # lexicon.txt provides the pronunciation dictionary for Chinese characters.
-        # data_dir is empty — this model does not use espeak-ng.
         "lexicon": "lexicon.txt",
-        "data_dir": "",
         "sample_rate": 8000,
         "description": "Chinese Mandarin (VITS, AiShell3, 174 speakers, 8 kHz)",
     },
@@ -285,11 +293,22 @@ _TTS_MODELS: dict[str, dict] = {
         "model": "model.int8.onnx",
         "voices": "voices.bin",
         "tokens": "tokens.txt",
-        "data_dir": "espeak-ng-data",
+        "english": True,
         "sample_rate": 24000,
         "description": "English (Kitten TTS Nano v0.8, quantized)",
     },
 }
+
+_ENGLISH_LEXICON_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+)
+_ENGLISH_RULES_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/english-tn.tar.bz2"
+)
+# The dictionary lookup fails for words that touch these characters.
+_ENGLISH_PUNCTUATION = str.maketrans({
+    "‘": "'", "’": "'", "“": " ", "”": " ", '"': " ", "(": " ", ")": " ", "–": ", ", "—": ", ",
+})
 
 # ── Supertonic-3 shared model metadata ───────────────────────────────────────
 _SUPERTONIC_BASE: dict = {
@@ -322,8 +341,7 @@ _SUPERTONIC_BASE: dict = {
 #
 # Languages that already have a dedicated model in _TTS_MODELS (eng, deu, fra,
 # spa, ind, zho, jpn) keep their existing default.  All others use supertonic-3.
-# ind-supertonic provides an alternative Supertonic-3 model for Indonesian.
-# jpn-supertonic provides an alternative Supertonic-3 model for Japanese.
+# <code>-supertonic provides Supertonic-3 as an alternative for those it supports.
 _SUPERTONIC_LANGUAGES: dict[str, dict] = {
     "kor": {
         "lang_code": "ko",
@@ -424,6 +442,22 @@ _SUPERTONIC_LANGUAGES: dict[str, dict] = {
     "vie": {
         "lang_code": "vi",
         "description": "Vietnamese (Supertonic-3, 10 speakers)",
+    },
+    "eng-supertonic": {
+        "lang_code": "en",
+        "description": "English (Supertonic-3, 10 speakers)",
+    },
+    "deu-supertonic": {
+        "lang_code": "de",
+        "description": "German (Supertonic-3, 10 speakers)",
+    },
+    "fra-supertonic": {
+        "lang_code": "fr",
+        "description": "French (Supertonic-3, 10 speakers)",
+    },
+    "spa-supertonic": {
+        "lang_code": "es",
+        "description": "Spanish (Supertonic-3, 10 speakers)",
     },
     "ind-supertonic": {
         "lang_code": "id",
@@ -600,8 +634,8 @@ def _require_piper_plus():
         from piper.voice import PiperVoice  # noqa: PLC0415
     except ImportError as exc:  # pragma: no cover - depends on environment
         _error(
-            "piper-plus is required for Japanese TTS. "
-            "Install it with: pip install piper-plus"
+            "piper-plus 1.x is required for Japanese TTS (2.x is not supported). "
+            "Install it with: pip install 'sherox[tts-ja]'"
         )
         raise AssertionError("unreachable") from exc
     piper_runtime = SimpleNamespace(
@@ -727,19 +761,7 @@ def _ensure_model(lang: str, model_dir: Optional[Path], project_dir: Path) -> Pa
     _download_file(meta["url"], archive)
 
     _info("Extracting…")
-    try:
-        with tarfile.open(archive, "r:bz2") as tf:
-            if sys.version_info >= (3, 12):
-                tf.extractall(models_root, filter="data")
-            else:  # pragma: no cover
-                tf.extractall(models_root, members=_safe_tar_members(tf, models_root))
-    except Exception as exc:
-        _error(f"Extraction failed: {exc}")
-
-    archive.unlink(missing_ok=True)
-
-    if not target_dir.is_dir():
-        _error(f"Expected model directory not found after extraction: {target_dir}")
+    _extract_archive(archive, meta["extracted"], target_dir)
 
     model_cache.migrate(target_dir, f"tts_{lang}")
     _info(f"Model saved to '{target_dir}'.\n")
@@ -748,15 +770,42 @@ def _ensure_model(lang: str, model_dir: Optional[Path], project_dir: Path) -> Pa
 
 # ── TTS engine ────────────────────────────────────────────────────────────────
 
-def build_tts(cfg: TtsConfig, project_dir: Path):
-    """Build a TTS backend instance from *cfg*."""
-
-    lang = _normalize_language(cfg.language)
+def check_language(language: str) -> str:
+    """Return the key of *language* in the registry; ConfigError if no voice can speak it."""
+    lang = _normalize_language(language)
     if lang not in _TTS_MODELS:
         _error(
             f"Unsupported language '{lang}'. Supported: {list(_TTS_MODELS.keys())}"
         )
+    if _TTS_MODELS[lang].get("silent"):
+        _error(
+            f"The '{lang}' voice makes no sound with sherpa-onnx 2.0 or newer. "
+            f"Use --lang {lang}-supertonic instead."
+        )
+    return lang
 
+
+def _english_frontend(project_dir: Path) -> tuple[str, str]:
+    """Return the paths of the English dictionary and number rules, downloaded if needed."""
+    models_root = project_dir / "models"
+    models_root.mkdir(parents=True, exist_ok=True)
+    lexicon = models_root / "lexicon-en-us.txt"
+    rules = models_root / "english-tn" / "english_tn.fst"
+    if not lexicon.is_file():
+        _info("English pronunciation dictionary not found.")
+        _download_file(_ENGLISH_LEXICON_URL, lexicon)
+    if not rules.is_file():
+        _info("English number rules not found.")
+        archive = models_root / "english-tn.tar.bz2"
+        _download_file(_ENGLISH_RULES_URL, archive)
+        _extract_archive(archive, "english-tn", rules.parent)
+    return str(lexicon), str(rules)
+
+
+def build_tts(cfg: TtsConfig, project_dir: Path):
+    """Build a TTS backend instance from *cfg*."""
+
+    lang = check_language(cfg.language)
     meta = _TTS_MODELS[lang]
     if meta["backend"] == "piper_plus":
         if cfg.model_dir:
@@ -786,36 +835,41 @@ def build_tts(cfg: TtsConfig, project_dir: Path):
         models_root.mkdir(parents=True, exist_ok=True)
         target_dir = models_root / meta["extracted"]
 
-        if target_dir.is_dir():
-            return SimpleNamespace(
-                backend="kitten",
-                model=str(target_dir),
+        if not target_dir.is_dir():
+            _info(f"TTS model for '{lang}' not found.")
+            archive = models_root / meta["archive"]
+            _download_file(meta["url"], archive)
+
+            _info("Extracting…")
+            _extract_archive(archive, meta["extracted"], target_dir)
+
+            _info(f"Model saved to '{target_dir}'.\n")
+
+        lexicon, rules = _english_frontend(project_dir)
+
+        import sherpa_onnx  # noqa: PLC0415
+
+        config = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                kitten=sherpa_onnx.OfflineTtsKittenModelConfig(
+                    model=str(target_dir / meta["model"]),
+                    voices=str(target_dir / meta["voices"]),
+                    tokens=str(target_dir / meta["tokens"]),
+                    lexicon=lexicon,
+                ),
+                num_threads=cfg.num_threads,
+            ),
+            rule_fsts=rules,
+        )
+
+        if not config.validate():
+            _error(
+                "TTS config is invalid — check that all model files exist and are valid."
             )
 
-        # Download and extract
-        _info(f"TTS model for '{lang}' not found.")
-        archive = models_root / meta["archive"]
-        _download_file(meta["url"], archive)
-
-        _info("Extracting…")
-        try:
-            with tarfile.open(archive, "r:bz2") as tf:
-                if sys.version_info >= (3, 12):
-                    tf.extractall(models_root, filter="data")
-                else:  # pragma: no cover
-                    tf.extractall(models_root, members=_safe_tar_members(tf, models_root))
-        except Exception as exc:
-            _error(f"Extraction failed: {exc}")
-
-        archive.unlink(missing_ok=True)
-
-        if not target_dir.is_dir():
-            _error(f"Expected model directory not found after extraction: {target_dir}")
-
-        _info(f"Model saved to '{target_dir}'.\n")
         return SimpleNamespace(
             backend="kitten",
-            model=str(target_dir),
+            model=sherpa_onnx.OfflineTts(config),
         )
 
     if meta["backend"] == "supertonic":
@@ -829,19 +883,7 @@ def build_tts(cfg: TtsConfig, project_dir: Path):
             _download_file(meta["url"], archive)
 
             _info("Extracting…")
-            try:
-                with tarfile.open(archive, "r:bz2") as tf:
-                    if sys.version_info >= (3, 12):
-                        tf.extractall(models_root, filter="data")
-                    else:  # pragma: no cover
-                        tf.extractall(models_root, members=_safe_tar_members(tf, models_root))
-            except Exception as exc:
-                _error(f"Extraction failed: {exc}")
-
-            archive.unlink(missing_ok=True)
-
-            if not target_dir.is_dir():
-                _error(f"Expected model directory not found after extraction: {target_dir}")
+            _extract_archive(archive, meta["extracted"], target_dir)
 
             _info(f"Model saved to '{target_dir}'.\n")
 
@@ -881,22 +923,21 @@ def build_tts(cfg: TtsConfig, project_dir: Path):
     model_dir_override = Path(cfg.model_dir) if cfg.model_dir else None
     model_dir = _ensure_model(lang, model_dir_override, project_dir)
 
-    # Build path strings for optional model fields.
-    # Only join model_dir with the field when the field is non-empty — an empty
-    # data_dir or lexicon should pass "" to sherpa-onnx, not str(model_dir / "").
-    lexicon_path = str(model_dir / meta["lexicon"]) if meta.get("lexicon") else ""
-    data_dir_path = str(model_dir / meta["data_dir"]) if meta.get("data_dir") else ""
+    if meta.get("english"):
+        lexicon, rules = _english_frontend(project_dir)
+    else:
+        lexicon, rules = str(model_dir / meta["lexicon"]), ""
 
     config = sherpa_onnx.OfflineTtsConfig(
         model=sherpa_onnx.OfflineTtsModelConfig(
             vits=sherpa_onnx.OfflineTtsVitsModelConfig(
                 model=str(model_dir / meta["model"]),
-                lexicon=lexicon_path,
-                data_dir=data_dir_path,
+                lexicon=lexicon,
                 tokens=str(model_dir / meta["tokens"]),
             ),
             num_threads=cfg.num_threads,
         ),
+        rule_fsts=rules,
     )
 
     if not config.validate():
@@ -938,7 +979,9 @@ def _should_save(cfg: TtsConfig) -> bool:
 # tuned by ear): 200ms reads as a natural sentence break without dragging.
 _SUPERTONIC_SENTENCE_PAUSE_MS = 200
 _SUPERTONIC_SILENCE_TRIM_THRESH = 0.01
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?])\s*")
+# . ! ? also occur inside 3.14 and example.com: a space or Japanese text must follow.
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<=[。！？])(?![。！？])\s*|(?<=[.!?])(?:\s+|(?=[ぁ-ヿ一-鿿]))")
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -967,12 +1010,22 @@ def synthesise_to_file(tts, text: str, cfg: TtsConfig) -> Optional[tuple[np.ndar
     """Synthesise *text*, optionally writing cfg.output.
 
     Returns audio when available in memory for playback.
+    Raises AudioError when the voice can speak nothing of *text*.
     """
     backend = getattr(tts, "__dict__", {}).get("backend", "sherpa_onnx")
     should_save = _should_save(cfg)
 
-    if backend == "sherpa_onnx":
+    if backend in ("sherpa_onnx", "kitten"):
+        lang = _normalize_language(cfg.language)
+        if _TTS_MODELS.get(lang, {}).get("english"):
+            text = text.translate(_ENGLISH_PUNCTUATION)
         samples, sample_rate = synthesise(tts, text, cfg)
+        if len(samples) == 0:
+            other = f"{lang[:3]}-supertonic"
+            hint = f" --lang {other} reads every word." if other in _TTS_MODELS else ""
+            raise AudioError(
+                f"No audio was made: the '{lang}' voice knows no word of this text.{hint}"
+            )
         if should_save:
             soundfile = _require_soundfile()
             soundfile.write(cfg.output, samples, samplerate=sample_rate)
@@ -1000,44 +1053,6 @@ def synthesise_to_file(tts, text: str, cfg: TtsConfig) -> Optional[tuple[np.ndar
             wav_target.seek(0)
             samples, sample_rate = soundfile.read(wav_target, dtype="float32")
         return np.asarray(samples, dtype=np.float32), sample_rate
-
-    if backend == "kitten":
-        import sherpa_onnx  # noqa: PLC0415
-
-        lang = _normalize_language(cfg.language)
-        meta = _TTS_MODELS[lang]
-
-        model_path = Path(tts.model) / meta["model"]
-        voices_path = Path(tts.model) / meta["voices"]
-        tokens_path = Path(tts.model) / meta["tokens"]
-        data_dir_path = Path(tts.model) / meta["data_dir"]
-
-        config = sherpa_onnx.OfflineTtsConfig(
-            model=sherpa_onnx.OfflineTtsModelConfig(
-                kitten=sherpa_onnx.OfflineTtsKittenModelConfig(
-                    model=str(model_path),
-                    voices=str(voices_path),
-                    tokens=str(tokens_path),
-                    data_dir=str(data_dir_path),
-                ),
-                num_threads=cfg.num_threads,
-            ),
-        )
-
-        if not config.validate():
-            _error(
-                "TTS config is invalid — check that all model files exist and are valid."
-            )
-
-        tts_instance = sherpa_onnx.OfflineTts(config)
-        audio = tts_instance.generate(text=text, sid=cfg.speaker_id, speed=cfg.speed)
-        samples = np.array(audio.samples, dtype=np.float32)
-        sample_rate = audio.sample_rate
-
-        if should_save:
-            soundfile = _require_soundfile()
-            soundfile.write(cfg.output, samples, samplerate=sample_rate)
-        return samples, sample_rate
 
     if backend == "supertonic":
         import sherpa_onnx  # noqa: PLC0415
@@ -1136,7 +1151,8 @@ def _main_impl() -> None:
     tts = build_tts(cfg, project_dir)
     _info("Synthesising…")
 
-    result = synthesise_to_file(tts, text, cfg)
+    with print_errors():
+        result = synthesise_to_file(tts, text, cfg)
 
     if cfg.play:
         if result is None:

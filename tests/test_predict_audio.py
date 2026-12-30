@@ -9,6 +9,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
+import audiokit
 import numpy as np
 import pytest
 import soundfile as sf
@@ -109,6 +110,10 @@ class TestAudioSpec:
         assert spec.feature_set == "eGeMAPSv02"
         assert spec.sampling_rate == RATE
         assert spec.extractor_version == "2.6.0"
+
+    def test_level_as_opensmile_spells_it(self, bundle_dir):
+        edit_manifest(bundle_dir, lambda m: m["features"].update(level="Functionals"))
+        assert load_audio_spec(load_spec(bundle_dir)).feature_level == "functionals"
 
     @pytest.mark.parametrize("change, message", [
         ({"type": ["os", "praat"]}, "feature type"),
@@ -316,6 +321,14 @@ class TestSegmentFile:
         assert segments == [Segment("a.wav", 1.0, 2.5), Segment("b.wav", 0.0, None)]
         assert ids[0] == {"file": "a.wav", "end": "2.5", "start": "1"}
 
+    def test_audiokit_table(self, tmp_path):
+        path = tmp_path / "s.csv"
+        audiokit.write_segments_csv(path, [
+            {"source_file": "a.wav", "start": 1.0, "end": 2.5, "segment_file": "s0.wav"}])
+        segments, ids = read_segments(str(path))
+        assert segments == [Segment("a.wav", 1.0, 2.5)]
+        assert ids[0]["file"] == "a.wav"
+
     def test_spaces_in_the_header(self, tmp_path):
         path = tmp_path / "s.csv"
         path.write_text("file, start, end\na.wav, 1, 2.5\n")
@@ -342,6 +355,7 @@ class TestSegmentFile:
     @pytest.mark.parametrize("text, message", [
         ("path,start\na.wav,1\n", "expected the columns"),
         ("file,start,start\na.wav,1,2\n", "expected the columns"),
+        ("file,source_file\na.wav,b.wav\n", "expected the columns"),
         ("file,start\na.wav,one\n", "line 2: 'one' in column 'start' is not a time"),
         ("file,start\na.wav\n", "line 2: expected 2 values"),
         ("file,start\n", "no data rows"),

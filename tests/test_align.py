@@ -163,12 +163,13 @@ class TestRun:
             _run(["--wav", str(tmp_path / "no.wav"), "--transcript", str(files[1])])
         assert e.value.code == 1
 
-    def test_stereo_audio_exits_1(self, files, tmp_path, fake_backend):
+    def test_stereo_audio_is_mixed_with_a_note_on_stderr(self, files, tmp_path, fake_backend, capsys):
         st = tmp_path / "st.wav"
-        _write_wav(st, channels=2)
-        with pytest.raises(SystemExit) as e:
-            _run(["--wav", str(st), "--transcript", str(files[1])])
-        assert e.value.code == 1
+        _write_wav(st, channels=2, sr=44100)
+        _run(["--wav", str(st), "--transcript", str(files[1])])
+        out, err = capsys.readouterr()
+        assert json.loads(out)["audio"]["duration"] == 1.0
+        assert "2 channels" in err
 
     def test_not_audio_exits_1(self, files, tmp_path, fake_backend):
         bad = tmp_path / "bad.wav"

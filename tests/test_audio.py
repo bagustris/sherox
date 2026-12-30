@@ -3,7 +3,13 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from sherox.audio import mic_stream, pipe_stream, read_wav
+import soundfile as sf
+
+from sherox import AudioError
+from sherox.audio import (
+    _resample, load_audio, mic_stream, pipe_stream, probe_audio, read_wav, resample_stream,
+    wav_duration,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -61,12 +67,16 @@ class TestReadWav:
 
         assert result == []
 
-    def test_raises_on_multichannel(self):
-        mock_file = _make_sf_mock(2, 16000, np.array([], dtype="float32"))
+    @pytest.mark.parametrize("rate", [16000, 44100])
+    def test_mixes_channels(self, rate):
+        data = np.tile(np.array([0.5, 0.1], dtype="float32"), (rate, 1))
+        mock_file = _make_sf_mock(2, rate, data)
 
         with patch("sherox.audio.sf.SoundFile", return_value=mock_file):
-            with pytest.raises(ValueError, match="mono"):
-                list(read_wav("stereo.wav"))
+            result = np.concatenate(list(read_wav("stereo.wav")))
+
+        assert result.shape == (16000,)
+        assert result[8000] == pytest.approx(0.3, abs=1e-3)
 
     def test_resamples_wrong_sample_rate(self):
         # 44100 → 16000: roughly 36% of original length
@@ -108,6 +118,92 @@ class TestReadWav:
             result = list(read_wav("dummy.wav"))
 
         assert result[0].dtype == np.float32
+
+
+# ---------------------------------------------------------------------------
+# load_audio, probe_audio
+# ---------------------------------------------------------------------------
+
+def _tone(rate, seconds=1.0, hz=440.0):
+    return 0.5 * np.sin(2 * np.pi * hz * np.arange(int(rate * seconds)) / rate).astype(np.float32)
+
+
+class TestLoadAudio:
+    @pytest.mark.parametrize("name", ["a.wav", "a.flac", "a.ogg", "a.mp3"])
+    @pytest.mark.parametrize("uploaded", [False, True])
+    def test_any_format_rate_and_channel_count(self, name, uploaded, tmp_path):
+        path = tmp_path / name
+        sf.write(path, np.column_stack([_tone(44100), _tone(44100)]), 44100)
+        notes = []
+        samples = load_audio(path.read_bytes() if uploaded else str(path), info=notes.append)
+        assert samples.dtype == np.float32
+        assert samples.ndim == 1
+        assert len(samples) == pytest.approx(16000, abs=1000)      # MP3 pads its frames
+        assert np.sqrt(np.mean(samples ** 2)) == pytest.approx(0.35, abs=0.03)
+        assert notes == ["Audio has 2 channels; mixing them to mono."]
+
+    def test_no_note_for_mono(self, tmp_path):
+        sf.write(tmp_path / "a.wav", _tone(8000), 8000)
+        notes = []
+        assert len(load_audio(str(tmp_path / "a.wav"), info=notes.append)) == 16000
+        assert notes == []
+
+    def test_unreadable(self, tmp_path):
+        path = tmp_path / "notes.txt"
+        path.write_text("not audio")
+        for call in (load_audio, wav_duration, lambda p: list(read_wav(p)),
+                     lambda p: probe_audio(p, print)):
+            with pytest.raises(AudioError, match=r"Cannot read audio file '.*notes\.txt'.*ffmpeg"):
+                call(str(path))
+        for upload in (b"not audio", b""):
+            with pytest.raises(AudioError, match="Cannot read the audio"):
+                load_audio(upload)
+
+    def test_missing(self, tmp_path):
+        with pytest.raises(AudioError, match="Audio file not found"):
+            load_audio(str(tmp_path / "missing.wav"))
+
+    def test_no_samples(self, tmp_path):
+        path = tmp_path / "empty.wav"
+        sf.write(path, np.zeros(0), 16000)
+        with pytest.raises(AudioError, match="empty.wav"):
+            load_audio(str(path))
+        with pytest.raises(AudioError, match="The audio is empty"):
+            load_audio(path.read_bytes())
+
+
+class TestResampleStream:
+    @pytest.mark.parametrize("rate", [48000, 44100, 22050, 8000, 11025])
+    @pytest.mark.parametrize("chunk", [160, 1000, 7680, 100000])
+    def test_equals_resampling_the_whole_signal(self, rate, chunk):
+        """Resampling each chunk on its own would click at every chunk border."""
+        signal = _tone(rate, 0.5) + np.random.default_rng(1).normal(0, 0.1, rate // 2).astype("f4")
+        chunks = (signal[i : i + chunk] for i in range(0, len(signal), chunk))
+        result = np.concatenate(list(resample_stream(chunks, rate, 16000)))
+        expected = _resample(signal, rate, 16000)
+        assert len(result) == len(expected)
+        # At its ends scipy continues a whole signal; a stream starts from silence there.
+        np.testing.assert_allclose(result[32:-32], expected[32:-32], atol=1e-5)
+
+    def test_same_rate_passes_the_chunks_through(self):
+        chunks = [np.zeros(160), np.ones(80)]
+        assert [c is d for c, d in zip(resample_stream(chunks, 16000, 16000), chunks, strict=True)] == [True, True]
+
+    def test_little_delay(self):
+        """A live chunk comes out at once except for the filter's few milliseconds."""
+        fed = []
+
+        def source():
+            for _ in range(5):
+                fed.append(7680)
+                yield np.zeros(7680, dtype=np.float32)
+
+        stream = resample_stream(source(), 48000, 16000)
+        assert len(next(stream)) >= 2560 - 32
+        assert len(fed) == 1
+
+    def test_no_audio(self):
+        assert list(resample_stream([], 48000, 16000)) == []
 
 
 # ---------------------------------------------------------------------------

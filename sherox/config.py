@@ -86,6 +86,7 @@ class SegmentConfig:
     show_timestamps: bool = True        # print [start – end] per segment
     show_mic_level: bool = True
     output_dir: str = ""                # save segment wav clips here if set
+    csv: str = ""                       # write the list of segments here if set
 
 
 # ── Speaker Identification ───────────────────────────────────────────────────
@@ -96,7 +97,7 @@ class SidConfig:
 
     model: str = "models/nemo_en_titanet_large.onnx"
     threshold: float = 0.6          # cosine similarity cutoff; below → "unknown"
-    sample_rate: int = 16000        # expected rate for WAV input
+    sample_rate: int = 16000        # unused: WAV input is resampled to 16 kHz
     capture_rate: int = 16000       # mic capture rate (resampled internally)
     chunk_size: float = 0.1         # seconds per mic chunk
     num_threads: int = 4
@@ -127,11 +128,13 @@ class LidConfig:
 
     num_threads: int = 4
     provider: str = "cpu"           # "cpu" | "cuda" | "coreml"
-    sample_rate: int = 16000        # expected rate for WAV input
+    sample_rate: int = 16000        # unused: WAV input is resampled to 16 kHz
     capture_rate: int = 16000       # mic capture rate (resampled internally)
     chunk_size: float = 0.1         # seconds per mic chunk
     vad_model: str = ""             # resolved path to silero_vad.onnx (mic mode)
-    wav: str = ""                   # path to input WAV file (--wav mode)
+    wav: str = ""                   # path to input WAV file
+    wavs: list[str] = field(default_factory=list)   # several input files (--wav mode)
+    json_output: bool = False       # print one JSON line per file
     show_mic_level: bool = True
 
 

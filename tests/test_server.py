@@ -1,7 +1,9 @@
 """Tests for sherox.server — FastAPI HTTP/WebSocket ASR API."""
 import io
 import json
-import time
+import re
+import threading
+import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -12,9 +14,11 @@ import pytest
 pytest.importorskip("fastapi", reason="fastapi not installed (pip install 'sherox[server]')")
 pytest.importorskip("httpx", reason="httpx not installed (pip install httpx)")
 
+from fastapi import WebSocketDisconnect  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import sherox.server as srv  # noqa: E402
+from sherox import ConfigError  # noqa: E402
 from sherox.config import Config  # noqa: E402
 
 
@@ -119,13 +123,17 @@ class TestTranscribe:
         assert resp.status_code == 200
         assert resp.json()["text"] == "hello world"
 
-    def test_wrong_sample_rate_returns_422(self, offline_client):
-        wav = _make_wav_bytes(sr=44100)
-        resp = offline_client.post(
-            "/transcribe", files={"file": ("audio.wav", wav, "audio/wav")}
-        )
+    @pytest.mark.parametrize("raw", [
+        b"", b"not audio at all", _make_wav_bytes(duration=0),
+    ], ids=["no bytes", "not audio", "no samples"])
+    def test_file_without_audio_is_422(self, offline_client, raw):
+        with patch.object(srv, "_run_asr") as run_asr:
+            resp = offline_client.post(
+                "/transcribe", files={"file": ("audio.wav", raw, "audio/wav")}
+            )
         assert resp.status_code == 422
-        assert "Hz" in resp.json()["error"]
+        assert "audio" in resp.json()["error"]
+        run_asr.assert_not_called()
 
     def test_no_file_returns_422(self, offline_client):
         resp = offline_client.post("/transcribe")
@@ -164,23 +172,16 @@ def _make_vad(empty_side_effects: list, samples=None) -> MagicMock:
     return vad
 
 
-def _wait_until(predicate, timeout: float = 2.0, interval: float = 0.01) -> bool:
-    """Poll *predicate* until it's true or *timeout* elapses.
+_STOP = json.dumps({"type": "stop"})
 
-    The WebSocket test client's `with ... as ws:` exit sends a close frame
-    but doesn't block until the server's async disconnect handler (which
-    calls vad.flush() in a `finally` block) has actually run — that happens
-    on the server's own event-loop thread, on its own schedule. Asserting
-    immediately after the `with` block exits is a real, if infrequent, race
-    (observed failing under full-suite load, never in isolation); poll for
-    it instead of hoping the scheduler is fast enough within one test.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return predicate()
+
+def _receive_all(ws) -> list[dict]:
+    """Return the messages that follow the stop message, until the server closes."""
+    messages = []
+    with pytest.raises(WebSocketDisconnect):
+        while True:
+            messages.append(json.loads(ws.receive_text()))
+    return messages
 
 
 class TestWebSocketOffline:
@@ -232,15 +233,51 @@ class TestWebSocketOffline:
             with offline_client.websocket_connect("/ws") as ws:
                 ws.send_bytes(b"\x00" * 5)  # odd length
 
-    def test_vad_flush_called_on_disconnect(self, offline_client):
-        mock_vad = _make_vad([True, True])
-        with patch.object(srv, "build_vad", return_value=mock_vad):
+    def test_stop_sends_the_last_words(self, offline_client):
+        """Speech without silence after it is still inside the VAD when the client stops."""
+        vad = MagicMock()
+        segments = []
+        vad.empty.side_effect = lambda: not segments
+        vad.pop.side_effect = lambda: segments.pop(0)
+        vad.flush.side_effect = lambda: segments.append(None)
+        vad.front.samples = [0.0] * 160
+        with (
+            patch.object(srv, "build_vad", return_value=vad),
+            patch.object(srv, "_run_asr", return_value="last words"),
+        ):
             with offline_client.websocket_connect("/ws") as ws:
                 ws.send_bytes(self._frame())
-        assert _wait_until(lambda: mock_vad.flush.call_count > 0), (
-            "vad.flush() was not called within the timeout after disconnect"
-        )
-        mock_vad.flush.assert_called_once()
+                ws.send_text(_STOP)
+                messages = _receive_all(ws)
+        assert messages == [{"type": "segment", "text": "last words"}, {"type": "done"}]
+
+    @pytest.mark.parametrize("text", ["hello", "[1]", '{"type": "other"}'])
+    def test_other_text_frames_are_ignored(self, offline_client, text):
+        with patch.object(srv, "build_vad", return_value=_make_vad([True, True])) as build_vad:
+            with offline_client.websocket_connect("/ws") as ws:
+                ws.send_text(text)
+                ws.send_bytes(self._frame())
+                ws.send_text(_STOP)
+                assert _receive_all(ws) == [{"type": "done"}]
+        build_vad.return_value.accept_waveform.assert_called_once()
+
+    def test_disconnect_without_stop_decodes_nothing_more(self, offline_client):
+        vad = _make_vad([True, True])
+        handled = threading.Event()
+        handler = srv._handle_ws_offline
+
+        async def observed(*args):
+            await handler(*args)
+            handled.set()
+
+        with (
+            patch.object(srv, "build_vad", return_value=vad),
+            patch.object(srv, "_handle_ws_offline", observed),
+        ):
+            with offline_client.websocket_connect("/ws") as ws:
+                ws.send_bytes(self._frame())
+            assert handled.wait(5)      # the server notices the disconnect on its own thread
+        vad.flush.assert_not_called()
 
     def test_multiple_segments_in_one_chunk(self, offline_client):
         """VAD that fires twice should produce two segment messages."""
@@ -325,6 +362,25 @@ class TestWebSocketOnline:
             ws.send_bytes(self._frame())
             # no message to receive — just verify no crash
 
+    def test_stop_sends_the_last_words(self, online_client):
+        """Without a silence there is no endpoint; the text comes with the stop message."""
+        client, mock_rec = online_client
+        stream = mock_rec.create_stream.return_value
+        flushed = [""]
+        mock_rec.get_result.side_effect = lambda s: flushed[0]
+
+        def accept(_rate, samples):
+            if len(samples) > 1600:         # the silence that pushes the last frames through
+                flushed[0] = " last words "
+
+        stream.accept_waveform.side_effect = accept
+        with client.websocket_connect("/ws") as ws:
+            ws.send_bytes(self._frame())
+            ws.send_text(_STOP)
+            assert _receive_all(ws) == [
+                {"type": "segment", "text": "last words"}, {"type": "done"},
+            ]
+
 
 # ── _int16_to_float32 ─────────────────────────────────────────────────────────
 
@@ -368,11 +424,42 @@ class TestTranscribeBytes:
             model_name="model",
         )
 
-    def test_wrong_rate_raises_value_error(self, offline_client):
-        wav = _make_wav_bytes(sr=8000)
+    @pytest.mark.parametrize("mode, run", [("offline", "_run_asr"), ("online", "_run_asr_online")])
+    def test_other_rates_are_resampled(self, offline_client, mode, run):
+        wav = _make_wav_bytes(sr=44100, duration=1.0, channels=2)
+        asr = self._make_asr(offline_client, mode)
+        with patch.object(srv, run, return_value="ok") as run_asr:
+            assert srv._transcribe_bytes(wav, asr) == "ok"
+        _, samples, sample_rate = run_asr.call_args.args
+        assert samples.shape == (16000,)
+        assert sample_rate == 16000
+
+    def test_long_audio_is_decoded_in_segments(self, offline_client):
+        """Whisper only hears the first 30 s of what it gets."""
+        fed = []
+        segments = []
+
+        def accept(samples):
+            fed.append(len(samples))
+            if len(fed) in (10, 20):
+                segments.append(MagicMock(samples=[0.0] * 1000 * len(fed)))
+
+        vad = MagicMock()
+        vad.accept_waveform.side_effect = accept
+        vad.flush.side_effect = lambda: segments.append(MagicMock(samples=[0.0] * 30000))
+        vad.empty.side_effect = lambda: not segments
+        type(vad).front = property(lambda self: segments[0])
+        vad.pop.side_effect = lambda: segments.pop(0)
+        texts = {10000: "one", 20000: "", 30000: "three"}
+
         asr = self._make_asr(offline_client)
-        with pytest.raises(ValueError, match="Hz"):
-            srv._transcribe_bytes(wav, asr)
+        with (
+            patch.object(srv, "build_vad", return_value=vad),
+            patch.object(srv, "_run_asr", side_effect=lambda rec, s, sr: texts[len(s)]),
+        ):
+            text = srv._transcribe_bytes(_make_wav_bytes(duration=40.5), asr)
+        assert text == "one three"
+        assert sum(fed) == 40.5 * 16000
 
     def test_stereo_downmixed(self, offline_client):
         wav = _make_wav_bytes(sr=16000, channels=2)
@@ -451,7 +538,61 @@ class TestMainHaasJa:
             srv._main_impl()
         assert create_app.call_args[0][0].offline is False
 
-    def test_offline_constants_include_asr_ones(self):
-        from sherox import asr
-        assert set(asr._OFFLINE_ONLY_TYPES) <= set(srv._OFFLINE_ONLY_TYPES)
-        assert srv._OFFLINE_ONLY_NAME_PATTERNS == asr._OFFLINE_ONLY_NAME_PATTERNS
+
+class TestModelRouting:
+    """The server resolves models with the code of sherox.asr."""
+
+    def _cfg(self, *argv):
+        with patch("sys.argv", ["sherox.server", *argv]), \
+             patch.object(srv, "_create_app") as create_app, \
+             patch.object(srv.uvicorn, "run"):
+            srv._main_impl()
+        return create_app.call_args[0][0]
+
+    @pytest.mark.parametrize("argv, model_dir, offline", [
+        ([], "parakeet-tdt-0.6b-v2-int8", True),
+        (["--language", "ja"], "parakeet-ctc-ja-int8", True),
+        (["--language", "de"], "zipformer-de-2025", False),
+        (["--language", "de", "--offline"], "nemo-de-int8", True),
+        (["--language", "id"], "zipformer-multilingual-2025-02-10", False),
+        (["--language", "id", "--offline"], "zipformer-multilingual-2025-02-10", False),
+        (["--model-type", "ja-en"], "reazonspeech-ja-en", True),
+        (["--model-type", "sense_voice"],
+         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17", True),
+    ])
+    def test_default_models(self, argv, model_dir, offline):
+        cfg = self._cfg(*argv)
+        assert (Path(cfg.model_dir).name, cfg.offline) == (model_dir, offline)
+
+    @pytest.mark.parametrize("argv", [
+        ["--offline", "--model-type", "whisper", "--language", "en"], ["--language", "fr"],
+    ])
+    def test_no_default_model_is_an_error(self, argv, capsys):
+        with pytest.raises(ConfigError, match="--model-dir"):
+            self._cfg(*argv)
+        assert "--model-dir" in " ".join(capsys.readouterr().err.split())
+
+    def test_type_alias_is_replaced_before_the_model_is_built(self):
+        cfg = self._cfg("--model-type", "parakeet-ctc-ja")
+        with (
+            patch.object(srv, "_startup_validate_model") as validate,
+            patch.object(srv, "_startup_validate_vad", return_value="vad.onnx"),
+            patch.object(srv, "build_offline_recognizer") as build,
+            patch.object(srv, "warmup_offline_recognizer"),
+            TestClient(srv._create_app(cfg, Path("/fake/project"))),
+        ):
+            assert validate.call_args.args[1] == "parakeet-ctc-ja"     # picks the download
+            assert build.call_args.args[0].model_type == "nemo_ctc"
+
+
+class TestDemoPage:
+    def test_is_in_the_installed_package(self):
+        with open(Path(srv.__file__).parent.parent / "pyproject.toml", "rb") as f:
+            package_data = tomllib.load(f)["tool"]["setuptools"]["package-data"]["sherox"]
+        assert "static/*" in package_data
+
+    def test_is_served(self, offline_client):
+        page = offline_client.get("/static/")
+        assert page.status_code == 200
+        size = int(re.search(r"CHUNK_SAMPLES = (\d+)", page.text).group(1))
+        assert size in {256, 512, 1024, 2048, 4096, 8192, 16384}    # createScriptProcessor
