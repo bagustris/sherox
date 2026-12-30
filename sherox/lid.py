@@ -37,7 +37,9 @@ from rich.markup import escape
 
 from . import ConfigError
 from .asr_engine import MIN_DECODE_S, _require_sherpa_onnx, build_vad
-from .audio import SAMPLE_RATE, load_audio, mic_stream, probe_audio, resample_stream
+from .audio import (
+    SAMPLE_RATE, add_channel_arg, load_audio, mic_stream, probe_audio, resample_stream,
+)
 from .config import Config as _AsrConfig, LidConfig
 from .utils import download_file as _download_file
 from .utils import render_mic_level as _render_mic_level
@@ -176,10 +178,10 @@ def _validate_vad(project_dir: Path) -> str:
     return str(vad_path)
 
 
-def _load_wav_flat(path: str) -> Tuple[np.ndarray, int]:
+def _load_wav_flat(path: str, channel: int | str = LidConfig.channel) -> Tuple[np.ndarray, int]:
     """Load an audio file and return (float32 mono samples, sample_rate)."""
     with print_errors():
-        return load_audio(path, info=_info), SAMPLE_RATE
+        return load_audio(path, info=_info, channel=channel), SAMPLE_RATE
 
 
 def _build_slid(cfg: LidConfig):
@@ -223,7 +225,7 @@ def run_wav(cfg: LidConfig) -> None:
 
     for wav in cfg.wavs or [cfg.wav]:
         _info(f"Processing: {wav}\n")
-        samples, sr = _load_wav_flat(wav)
+        samples, sr = _load_wav_flat(wav, cfg.channel)
         lang = _identify(slid, samples, sr)
         if cfg.json_output:
             line = {"file": wav, "language": lang, "name": language_name(lang)}
@@ -289,6 +291,7 @@ def parse_args() -> argparse.Namespace:
     mode.add_argument(
         "--wav", nargs="+", metavar="PATH", help="Identify the language of WAV file(s)"
     )
+    add_channel_arg(parser, default=LidConfig.channel)
 
     parser.add_argument(
         "--size",
@@ -357,7 +360,7 @@ def _main_impl() -> None:
         _error("--json needs --wav.")
     for wav in args.wav or []:              # before a download or the first result
         with print_errors():
-            probe_audio(wav, lambda _: None)
+            probe_audio(wav, lambda _: None, args.channel)
 
     cfg = LidConfig(
         encoder=args.encoder,
@@ -369,6 +372,7 @@ def _main_impl() -> None:
         capture_rate=args.capture_rate,
         chunk_size=args.chunk_size,
         wavs=args.wav or [],
+        channel=args.channel,
         json_output=args.json_output,
         show_mic_level=not args.no_mic_level,
     )

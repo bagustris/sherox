@@ -9,8 +9,10 @@ Usage:
 
 API endpoints:
     GET  /health       -> {"status": "ok", "languages_loaded": [...]}
-    POST /transcribe   -> multipart form: file=<audio file>, lang="en" (optional)
-                          -> JSON {"text": "...", "lang": "en"}
+    POST /transcribe   -> multipart form: file=<audio file>, lang="en" (optional),
+                             channel="mix" (optional; or "strict", or a number from 0)
+                          -> JSON {"text": "...", "lang": "en"}; the X-Sherox-Channel
+                             header has the channel selection that was used
 
 ASR recognizers are built lazily per language on first request and cached for
 the lifetime of the process (mirrors sherox.tts_server's _TtsCache pattern), so
@@ -35,7 +37,7 @@ from typing import Callable
 import numpy as np
 
 try:
-    from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+    from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.routing import APIRouter
     import uvicorn
@@ -48,7 +50,7 @@ except ImportError as _e:  # pragma: no cover
 from . import AudioError, ConfigError
 from .asr import _normalize_language, ensure_model, resolve_language_model
 from .asr_engine import build_offline_recognizer, build_recognizer, warmup_offline_recognizer
-from .audio import load_audio
+from .audio import load_audio, parse_channel
 from .config import Config
 from .streaming import _run_asr, _run_asr_online
 from .utils import run_cli as _run_cli
@@ -130,6 +132,7 @@ def _create_app(project_dir: Path, num_threads: int, sample_rate: int = 16000) -
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Sherox-Channel"],
     )
     app.include_router(router)
     return app
@@ -148,20 +151,30 @@ async def health(request: Request):
 
 
 @router.post("/transcribe")
-async def transcribe(request: Request, file: UploadFile = File(...), lang: str = Form("en")):
+async def transcribe(
+    request: Request,
+    response: Response,
+    file: UploadFile = File(...),
+    lang: str = Form("en"),
+    channel: str = Form("mix"),
+):
     """Transcribe an uploaded audio file (WAV, FLAC, OGG, MP3…).
 
-    Form fields: `file` (audio, any sample rate; channels are mixed to mono)
-    and `lang` (optional, default "en").
+    Form fields: `file` (audio, any sample rate), `lang` (optional, default "en"),
+    and `channel` (optional): "mix" averages the channels, a number selects one
+    (0 is the first), and "strict" accepts only mono.
     Returns ``{"text": "<transcription>", "lang": "<language>"}`` on success, and
-    status 422 for an unsupported language or a file that is empty or not audio.
+    status 422 for an unsupported language, a channel that the file does not have, or a
+    file that is empty or not audio.
     """
     cache: _AsrCache = request.app.state.asr_cache
     raw = await file.read()
 
     loop = asyncio.get_event_loop()
     try:
-        samples = await loop.run_in_executor(None, load_audio, raw, cache.sample_rate)
+        response.headers["X-Sherox-Channel"] = str(parse_channel(channel))
+        samples = await loop.run_in_executor(
+            None, load_audio, raw, cache.sample_rate, None, channel)
         transcribe_samples = await loop.run_in_executor(None, cache.get, lang)
         text = await loop.run_in_executor(None, transcribe_samples, samples)
     except (AudioError, ConfigError) as exc:

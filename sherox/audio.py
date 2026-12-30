@@ -1,4 +1,6 @@
+import argparse
 import logging
+import numbers
 import queue
 from contextlib import contextmanager
 from io import BytesIO
@@ -14,9 +16,13 @@ import numpy as np
 # private name so read_wav and any other callers are unchanged.
 from audiokit import resample as _resample
 
-from . import AudioError
+from . import AudioError, ConfigError, SherpaError
 
 SAMPLE_RATE = 16000     # Hz; what the models and the VAD work with
+
+# What to take from a file with several channels: a channel (counted from 0), their
+# average ("mix"), or nothing, because only mono is expected ("strict").
+Channel = int | str
 
 sd = SimpleNamespace(InputStream=None)
 sf = SimpleNamespace(SoundFile=None)
@@ -60,6 +66,8 @@ def _open_audio(source: str | bytes):
     try:
         with sf.SoundFile(BytesIO(source) if uploaded else source) as f:
             yield f
+    except SherpaError:         # from the code that uses f
+        raise
     except Exception as exc:  # noqa: BLE001 - soundfile raises several types
         if not uploaded and not Path(source).exists():
             raise AudioError(f"Audio file not found: {source}") from exc
@@ -71,19 +79,71 @@ def _open_audio(source: str | bytes):
         ) from exc
 
 
-def _to_mono(data: np.ndarray) -> np.ndarray:
-    return data if data.ndim == 1 else data.mean(axis=1)
+def parse_channel(value: Channel) -> Channel:
+    """Return *value* (e.g. "1" from a form) as a channel selection, or raise ConfigError."""
+    if isinstance(value, numbers.Integral) and value >= 0:
+        return int(value)
+    text = str(value).strip().lower()
+    if text in ("mix", "strict"):
+        return text
+    if text.isascii() and text.isdigit():
+        return int(text)
+    raise ConfigError(
+        f"Invalid channel '{value}': use 'mix', 'strict', or a number, 0 for the first channel."
+    )
 
 
-def probe_audio(source: str | bytes, info: Callable[[str], None]) -> int:
-    """Check that the audio is readable and return its sample rate.
+def add_channel_arg(parser: argparse.ArgumentParser, default: Channel, files: str = "--wav") -> None:
+    """Add ``--channel``, which selects a channel of the audio *files*."""
+    def channel(value: str) -> Channel:
+        try:
+            return parse_channel(value)
+        except ConfigError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
 
-    *info* is told when channels will be mixed, which is wrong for recordings
-    with a different speaker on each channel.
+    parser.add_argument(
+        "--channel", type=channel, default=default, metavar="CHANNEL",
+        help=(
+            f"What to use of {files} with several channels: a number (0 is the first "
+            "channel), 'mix' (their average), or 'strict' (stop with an error)"
+        ),
+    )
+
+
+def _check_channel(source: str | bytes, channels: int, channel: Channel) -> Channel:
+    """Return the parsed *channel*; AudioError if audio with so many *channels* lacks it."""
+    channel = parse_channel(channel)
+    name = "The audio" if isinstance(source, bytes) else f"Audio file '{source}'"
+    count = f"{channels} channel{'s' * (channels != 1)}"
+    if channel == "strict" and channels != 1:
+        raise AudioError(f"{name} has {count}, but the channel selection 'strict' needs mono.")
+    if isinstance(channel, int) and channel >= channels:
+        raise AudioError(f"{name} has {count}: there is no channel {channel} (0 is the first).")
+    return channel
+
+
+def _to_mono(data: np.ndarray, channel: Channel) -> np.ndarray:
+    if data.ndim == 1:
+        return data
+    if channel == "mix":
+        return data.mean(axis=1)
+    return data[:, channel].copy()
+
+
+def probe_audio(
+    source: str | bytes, info: Callable[[str], None], channel: Channel = "mix"
+) -> int:
+    """Check that the audio is readable and has *channel*, and return its sample rate.
+
+    *info* is told what will be used of audio with several channels. Mixing them is
+    wrong for recordings with a different speaker on each channel.
     """
     with _open_audio(source) as f:
+        channel = _check_channel(source, f.channels, channel)
         if f.channels > 1:
-            info(f"Audio has {f.channels} channels; mixing them to mono.")
+            use = ("mixing them to mono" if channel == "mix"
+                   else f"using only channel {channel} (0 is the first)")
+            info(f"Audio has {f.channels} channels; {use}.")
         return f.samplerate
 
 
@@ -91,16 +151,21 @@ def read_wav(
     path: str | bytes,
     target_sr: int = SAMPLE_RATE,
     chunk_size: float = 0.16,
+    channel: Channel = "mix",
 ) -> Generator[np.ndarray, None, None]:
     """Read an audio file (WAV, FLAC, MP3, etc.) and yield mono float32 chunks.
 
-    Several channels are averaged into one.  When the file's sample rate
-    matches *target_sr*, audio is streamed directly in chunks without loading
-    the full file into RAM.  When resampling is required, the file is loaded
-    once and resampled with scipy.signal.resample_poly before chunking,
-    avoiding boundary artifacts that block-wise resampling would introduce.
+    *channel* tells what to use of several channels: their average ("mix"), the
+    channel with this number (from 0), or none ("strict": only mono is accepted).
+
+    When the file's sample rate matches *target_sr*, audio is streamed directly
+    in chunks without loading the full file into RAM.  When resampling is
+    required, the file is loaded once and resampled with
+    scipy.signal.resample_poly before chunking, avoiding boundary artifacts that
+    block-wise resampling would introduce.
     """
     with _open_audio(path) as f:
+        channel = _check_channel(path, f.channels, channel)
         orig_sr = f.samplerate
         chunk_frames = int(target_sr * chunk_size)
 
@@ -110,10 +175,10 @@ def read_wav(
                 block = f.read(frames=chunk_frames, dtype="float32")
                 if len(block) == 0:
                     break
-                yield _to_mono(block)
+                yield _to_mono(block, channel)
         else:
             # Rates differ: load full file, resample once, then chunk.
-            data = _to_mono(f.read(dtype="float32"))
+            data = _to_mono(f.read(dtype="float32"), channel)
 
     if orig_sr != target_sr:
         data = _resample(data, orig_sr, target_sr)
@@ -127,15 +192,16 @@ def load_audio(
     source: str | bytes,
     target_sr: int = SAMPLE_RATE,
     info: Callable[[str], None] | None = None,
+    channel: Channel = "mix",
 ) -> np.ndarray:
     """Load an audio file or upload of any rate and channel count as mono float32.
 
-    Raises ``AudioError`` when it is missing, unreadable or empty.  *info*: see
-    :func:`probe_audio`.
+    Raises ``AudioError`` when it is missing, unreadable or empty, or lacks *channel*
+    (see :func:`read_wav`).  *info*: see :func:`probe_audio`.
     """
     if info is not None:
-        probe_audio(source, info)
-    chunks = list(read_wav(source, target_sr, chunk_size=10.0))
+        probe_audio(source, info, channel)
+    chunks = list(read_wav(source, target_sr, chunk_size=10.0, channel=channel))
     if not chunks:
         raise AudioError("The audio is empty" if isinstance(source, bytes)
                          else f"Audio file is empty: {source}")
@@ -171,6 +237,12 @@ def resample_stream(
     if rest > 0:
         out = _resample(np.concatenate([buffer, np.zeros(margin, np.float32)]), orig_sr, target_sr)
         yield out[skip : skip + -(-rest * up // down)]
+
+
+def channel_count(path: str) -> int:
+    """Return the number of channels of an audio file."""
+    with _open_audio(path) as f:
+        return f.channels
 
 
 def wav_duration(path: str) -> float:

@@ -64,6 +64,10 @@ class Config:
     # Latency diagnostics
     debug_latency: bool = False      # print per-segment endpoint→text timing to stderr
 
+    # What to use of input files with several channels: "mix" (average), "strict"
+    # (only mono is accepted) or the number of a channel, from 0
+    channel: int | str = "mix"
+
 
 # ── Segment ───────────────────────────────────────────────────────────────────
 
@@ -87,6 +91,7 @@ class SegmentConfig:
     show_mic_level: bool = True
     output_dir: str = ""                # save segment wav clips here if set
     csv: str = ""                       # write the list of segments here if set
+    channel: int | str = "mix"          # of the input file: "mix", "strict" or a number from 0
 
 
 # ── Speaker Identification ───────────────────────────────────────────────────
@@ -106,6 +111,7 @@ class SidConfig:
     vad_min_silence_duration: float = 1.0   # seconds of silence to end segment
     vad_min_speech_duration: float = 1.0    # minimum speech for a valid segment
     wav: str = ""                   # path to input WAV file (--wav mode)
+    channel: int | str = 0          # of WAV and reference files: "mix", "strict" or a number
     show_mic_level: bool = True
 
 
@@ -134,6 +140,7 @@ class LidConfig:
     vad_model: str = ""             # resolved path to silero_vad.onnx (mic mode)
     wav: str = ""                   # path to input WAV file
     wavs: list[str] = field(default_factory=list)   # several input files (--wav mode)
+    channel: int | str = 0          # of the input files: "mix", "strict" or a number from 0
     json_output: bool = False       # print one JSON line per file
     show_mic_level: bool = True
 
@@ -145,12 +152,23 @@ class TtsConfig:
     """Configuration for the TTS module (sherox.tts)."""
 
     # Directory where the TTS model lives (auto-resolved from language if empty).
+    # It must hold the files of the voice that `language` names.
     model_dir: str = ""
 
     # ISO 639-3 language code.
-    # Supported: "eng", "deu", "fra", "spa", "ind", "zho", "jpn".
+    # The keys of tts._TTS_MODELS, e.g. "eng", "zho", "jpn", "kor", "deu-supertonic".
     # Short aliases are also accepted (e.g., "en", "de", "zh", "ja").
     language: str = "eng"
+
+    # "deu", "fra", "spa" and "ind" are an error instead of being replaced by the
+    # Supertonic voice of the language.
+    strict_language: bool = False
+
+    # Never use the network: model files that are missing are an error.
+    no_download: bool = False
+
+    # Pronunciations that extend the English dictionary ("eng" and "eng-kitten" only).
+    lexicon: str = ""
 
     speaker_id: int = 0
     speed: float = 1.0
@@ -210,6 +228,9 @@ class KwsConfig:
     # WAV input path (empty means microphone mode).
     wav: str = ""
 
+    # What to use of a WAV file with several channels: "mix", "strict" or a number from 0.
+    channel: int | str = 0
+
     show_mic_level: bool = True
     verbose: bool = False
 
@@ -247,6 +268,9 @@ class WakeConfig:
 
     # WAV input path (empty means microphone mode).
     wav: str = ""
+
+    # What to use of a WAV file with several channels: "mix", "strict" or a number from 0.
+    channel: int | str = 0
 
 
 # ── Predict ───────────────────────────────────────────────────────────────────

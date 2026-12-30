@@ -75,12 +75,41 @@ sherox.asr --wav path/to/audio.wav
 ```
 
 > [!NOTE]
-> WAV, FLAC, OGG and MP3 files of any sample rate work: audio is resampled to 16 kHz, and several channels are mixed to mono. The same goes for `sherox.segment`, `sherox.align`, `sherox.sid`, `sherox.lid`, `sherox.kws`, `sherox.wake` and the ASR servers. If each speaker is on a channel of their own, extract the channels first. Convert other formats, such as M4A or video, with:
+> WAV, FLAC, OGG and MP3 files of any sample rate work: audio is resampled to 16 kHz. The same goes for `sherox.segment`, `sherox.align`, `sherox.sid`, `sherox.lid`, `sherox.kws`, `sherox.wake` and the ASR servers. Files with several channels: see [below](#files-with-several-channels). Convert other formats, such as M4A or video, with:
 > ```bash
 > ffmpeg -i input.m4a output.wav
 > ```
 
 The default English Parakeet int8 model is downloaded automatically on first run.
+
+### Files with several channels
+
+Recordings of interviews and calls often have each speaker on a channel of their own. `--channel` selects what the models hear:
+
+| `--channel` | Audio used |
+|---|---|
+| `0`, `1`, … | Only this channel; `0` is the first. An error if the file does not have it |
+| `mix` | The average of all channels. Sound that is inverted between channels cancels out |
+| `strict` | Mono files only; several channels are an error |
+
+```bash
+sherox.asr --wav interview.wav --channel 0      # the first speaker
+sherox.asr --wav interview.wav --channel 1      # the second one
+```
+
+| Command | Default |
+|---|---|
+| `sherox.asr`, `sherox.segment`, `sherox.align`, `POST /transcribe` of `sherox.server` and `sherox.asr_server` | `mix` |
+| `sherox.sid`, `sherox.lid`, `sherox.kws`, `sherox.wake` | `0` |
+| `sherox.predict`, `sherox.predict_server` | Always strict, no option: see [selecting a channel for prediction](SEGMENT_MODEL.md#one-channel-of-a-recording-for-sheroxpredict) |
+
+Mono files sound the same with every setting. For a file with several channels, a message tells what is used; with `--json`, and in `sherox.align`, it goes to stderr. The servers take a form field, and name the selection in the `X-Sherox-Channel` header:
+
+```bash
+curl localhost:8000/transcribe -F file=@interview.wav -F channel=1
+```
+
+In Python: `load_audio("interview.wav", channel=1)` from `sherox.audio`, or the `channel` field of `Config`, `SegmentConfig`, `SidConfig`, `LidConfig`, `KwsConfig` and `WakeConfig`.
 
 ## Speaker Diarization
 
@@ -184,6 +213,8 @@ See [ASR_MODEL.md](ASR_MODEL.md) for the complete supported ASR model catalog, g
 ```
 --mic                   Stream from microphone
 --wav PATH              Transcribe a WAV file
+--channel CHANNEL       What to use of files with several channels: a number (0 is
+                        the first), mix or strict (default: mix)
 --model-dir PATH        Sherpa-ONNX model directory
                           Default English: models/parakeet-tdt-0.6b-v2-int8
                           Other languages: selected from --lang/--language when supported
@@ -222,6 +253,8 @@ See [ASR_MODEL.md](ASR_MODEL.md) for the complete supported ASR model catalog, g
 --enroll NAME WAV [WAV…] Enroll a speaker from one or more WAV files
 --mic                    Stream from microphone (VAD-segmented)
 --wav PATH               Identify speaker in a WAV file
+--channel CHANNEL        What to use of --wav and reference files with several
+                         channels: a number (0 is the first), mix or strict (default: 0)
 --speaker-file PATH      Text file with 'name /path/to/ref.wav' entries
                            (default: speakers.txt)
 --model PATH             Speaker embedding ONNX model
@@ -240,10 +273,14 @@ See [ASR_MODEL.md](ASR_MODEL.md) for the complete supported ASR model catalog, g
 --file PATH             Read text from a file
 --lang LANG             ISO 639-3 language code (default: eng)
                         eng = English (Sherpa-ONNX Piper VITS)
-                        ind-supertonic = Indonesian (Supertonic-3)
+                        eng-supertonic = English (Supertonic-3), leaves out fewer words
                         jpn = Japanese (Piper Plus Tsukuyomi)
+--strict-lang           Stop for deu, fra, spa and ind instead of using the Supertonic
+                        voice of the language (their Piper voices make no sound any more)
 --model-dir PATH        Custom Sherpa-ONNX TTS model directory
                         (not used for the built-in Japanese Piper Plus backend)
+--no-download           Never use the network; missing model files are an error
+--lexicon PATH          Pronunciations to add to the dictionary of eng and eng-kitten
 --speaker-id N          Speaker identity index for multi-speaker models
 --speed F               Speech rate multiplier (default: 1.0)
 --output PATH           Output WAV file path (default: output.wav; use none or - with --play to skip saving)
@@ -268,7 +305,7 @@ sherox.tts --text "Hello world" --play --output none
 sherox.tts --text "こんにちは、今日は良い天気ですね。" --lang jpn
 ```
 
-See [TTS_MODEL.md](TTS_MODEL.md) for the supported built-in TTS languages, backends, and model details.
+See [TTS_MODEL.md](TTS_MODEL.md) for the supported built-in TTS languages, backends, and model details, the [words that the English voices leave out](TTS_MODEL.md#missing-english-words), and [using `sherox.tts` without network access](TTS_MODEL.md#without-network-access).
 
 ## Practical Examples
 
@@ -357,6 +394,8 @@ sherox.wake --mic --model models/my_wake_word.onnx
 ```
 --mic                    Stream from microphone
 --wav PATH               Spot keywords in a WAV file
+--channel CHANNEL        What to use of files with several channels: a number (0 is
+                         the first), mix or strict (default: 0)
 --keywords LIST          Comma-separated keyword phrases (required, or --keywords-file)
 --keywords-file PATH     Plain-text file with one keyword per line (required, or --keywords);
                            may also contain the tokens of the model
@@ -392,6 +431,8 @@ Model paths must point to `.onnx` files. Relative names are also searched under 
 ```
 --mic                    Stream from microphone
 --wav PATH               Scan a WAV file
+--channel CHANNEL        What to use of files with several channels: a number (0 is
+                         the first), mix or strict (default: 0)
 --model PATH             Path to a wake-word ONNX model (may be repeated for multiple)
 --threshold FLOAT        Detection threshold 0.0-1.0 (default: 0.5)
 --debounce SECS          Minimum seconds between detections (default: 2.0)
@@ -403,6 +444,8 @@ Model paths must point to `.onnx` files. Relative names are also searched under 
 ```
 --mic                    Stream from microphone
 --wav PATH [PATH ...]    Identify the language of WAV files
+--channel CHANNEL        What to use of files with several channels: a number (0 is
+                         the first), mix or strict (default: 0)
 --json                   With --wav, print a JSON line per file:
                            {"file": "a.wav", "language": "en", "name": "English"}
 --size {tiny,base,small,medium}
@@ -423,6 +466,8 @@ Model paths must point to `.onnx` files. Relative names are also searched under 
 ```
 --mic                    Segment microphone input
 --wav PATH               Segment a WAV file
+--channel CHANNEL        What to use of files with several channels: a number (0 is
+                         the first), mix or strict (default: mix)
 --vad-model {silero,ten-vad}
                          VAD model (default: silero)
 --ten-vad-model {ten-vad.onnx,ten-vad.int8.onnx}
@@ -454,6 +499,8 @@ sherox.align --wav audio.wav --transcript transcript.txt \
 
 ```
 --wav PATH               Audio file (required)
+--channel CHANNEL        What to use of files with several channels: a number (0 is
+                         the first), mix or strict (default: mix)
 --transcript PATH        UTF-8 text file with the transcript (required)
 --language CODE          Transcript language (default: en; default models: en, id, ja)
 --pretokenized           Japanese: transcript words are already space-separated
@@ -567,6 +614,7 @@ sherox/
 ├── audio_features.py  # openSMILE features from audio for ONNX bundles
 ├── hub.py         # ONNX bundles from Hugging Face, pinned to a commit
 ├── tts.py         # sherox.tts — Text-to-speech CLI
+├── english_lexicon.py  # Pronunciation dictionary of the English voices
 ├── wake.py        # sherox.wake — Wake-word detection CLI
 ├── asr_engine.py  # Unified model loading: ASR, VAD, diarization, embeddings
 ├── streaming.py   # Streaming & offline decode loops; rich terminal output
@@ -585,6 +633,7 @@ sherox/
 | `audio_features.py` | Computes the features a bundle declares from audio, or refuses |
 | `hub.py` | Downloads, verifies and caches ONNX bundles from Hugging Face |
 | `tts.py` | Text-to-speech synthesis and playback |
+| `english_lexicon.py` | Predicts the words that the English voices leave out; adds a user's pronunciations |
 | `wake.py` | Wake-word detection from microphone or WAV using custom `livekit-wakeword` ONNX models |
 | `asr_engine.py` | Builds `OnlineRecognizer`, `OfflineRecognizer`, `VoiceActivityDetector`, `OfflineSpeakerDiarization`, and `SpeakerEmbeddingExtractor` |
 | `streaming.py` | Feeds audio chunks to the recognizer; runs ASR and diarization concurrently; renders colour-coded output via `rich` |
@@ -637,6 +686,8 @@ sherox.segment --wav interview.wav --output-dir interview_segments/
 sherox.segment --wav interview.wav --csv segments.csv
 sherox.predict --model-dir ./bundle --segments segments.csv
 ```
+
+`sherox.predict` needs mono files at the sample rate of its model: see [one channel of a recording](SEGMENT_MODEL.md#one-channel-of-a-recording-for-sheroxpredict).
 
 ### HTTP Server Mode
 

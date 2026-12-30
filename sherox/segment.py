@@ -42,7 +42,9 @@ from .utils import download_file as _download_file
 from .utils import render_mic_level as _render_mic_level
 from .utils import clear_line, print_errors, split_seconds, write_text_atomic
 from .utils import run_cli as _run_cli
-from .audio import mic_stream, probe_audio, read_wav, resample_stream
+from .audio import (
+    add_channel_arg, channel_count, mic_stream, probe_audio, read_wav, resample_stream,
+)
 from .config import SegmentConfig
 
 sf = SimpleNamespace(write=None)
@@ -120,6 +122,7 @@ def parse_args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--mic", action="store_true", help="Segment microphone input")
     mode.add_argument("--wav", metavar="PATH", help="Segment a WAV file")
+    add_channel_arg(parser, default="mix")
 
     parser.add_argument(
         "--vad-model",
@@ -329,11 +332,12 @@ def _main_impl() -> None:
         show_mic_level=args.mic and not args.no_mic_level,
         output_dir=args.output_dir,
         csv=args.csv,
+        channel=args.channel,
     )
 
     if args.wav:
         with print_errors():
-            probe_audio(args.wav, _info)
+            probe_audio(args.wav, _info, cfg.channel)
 
     cfg.vad_model = _resolve_vad(cfg, project_dir)
 
@@ -343,7 +347,8 @@ def _main_impl() -> None:
         output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.wav:
-        audio = read_wav(args.wav, target_sr=cfg.sample_rate, chunk_size=cfg.chunk_size)
+        audio = read_wav(
+            args.wav, target_sr=cfg.sample_rate, chunk_size=cfg.chunk_size, channel=cfg.channel)
         _info(f"Segmenting: {args.wav}\n")
     else:
         audio = resample_stream(
@@ -370,6 +375,10 @@ def _main_impl() -> None:
     if cfg.csv:
         write_csv(cfg.csv, args.wav, segments)
         _info(f"Saved → {cfg.csv}")
+        if channel_count(args.wav) > 1:
+            _info(f"The table refers to '{args.wav}' with all its channels, which "
+                  "sherox.predict does not read. SEGMENT_MODEL.md tells how to select a "
+                  "channel first.")
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -1,10 +1,12 @@
 """Tests for sherox.tts_server — FastAPI HTTP TTS API."""
+import io
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import soundfile
 
 # ── Attempt to import FastAPI test deps; skip entire module if unavailable ────
 pytest.importorskip("fastapi", reason="fastapi not installed (pip install 'sherox[server]')")
@@ -14,6 +16,10 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import sherox.tts_server as tts_srv  # noqa: E402
 from sherox import AudioError  # noqa: E402
+
+from .test_tts import (  # noqa: E402, F401
+    _REQUESTS, _audio, _default_dir, _stage, _stage_english, no_network, sherpa,
+)
 
 
 # ── Shared fixtures ───────────────────────────────────────────────────────────
@@ -77,8 +83,8 @@ class TestSynthesize:
     @pytest.mark.parametrize("body", [
         b"text=hello", b"", b'["hello"]', b'"hello"',
         *(json.dumps({"text": "hello", **bad}).encode() for bad in (
-            {"text": None}, {"text": 5}, {"lang": 5}, {"lang": None}, {"lang": "klingon"},
-            {"lang": "deu"},
+            {"text": None}, {"text": 5}, {"text": " \n"}, {"text": "..."}, {"text": "😀"},
+            {"lang": 5}, {"lang": None}, {"lang": "klingon"}, {"lang": ""},
             {"speed": "abc"}, {"speed": None}, {"speed": 0}, {"speed": -1},
             {"speed": float("nan")}, {"speed": float("inf")},
             {"speaker_id": -1}, {"speaker_id": "x"}, {"speaker_id": 1.5},
@@ -132,7 +138,110 @@ class TestSynthesize:
         assert mock_build.call_count == 1
 
 
+# ── The same with sherox.tts instead of a mock; only sherpa-onnx is not real ──
+
+@pytest.mark.usefixtures("no_network")
+class TestVoices:
+    @pytest.fixture
+    def post(self, tmp_path, sherpa):
+        def post(text="Hello world.", options={}, **body):
+            nonlocal client
+            client = client or TestClient(
+                tts_srv._create_app(tmp_path, 3, no_download=True, **options))
+            return client.post("/synthesize", json={"text": text, **body})
+
+        client = None
+        return post
+
+    @pytest.mark.parametrize("lang, voice, code", _REQUESTS)
+    def test_replaced_voices(self, tmp_path, sherpa, post, caplog, lang, voice, code):
+        _stage(_default_dir(tmp_path, voice), voice)
+        response = post(lang=lang, speaker_id=7, speed=1.5)
+        assert response.status_code == 200
+        assert response.headers["X-Sherox-Voice"] == voice
+        assert soundfile.info(io.BytesIO(response.content)).samplerate == 44100
+        assert sherpa.OfflineTtsModelConfig.call_args.kwargs["num_threads"] == 3
+        generation = sherpa.OfflineTts.return_value.generate.call_args.args[1]
+        assert (generation.sid, generation.speed, generation.extra) == (7, 1.5, {"lang": code})
+        assert ("another speaker" in caplog.text) is (lang != voice)
+
+    def test_one_cache_entry_for_each_voice(self, tmp_path, sherpa, post):
+        _stage(_default_dir(tmp_path, "deu-supertonic"), "deu-supertonic")
+        for lang in ("deu", "de", "de_DE", "ger", "deu-supertonic"):
+            assert post(lang=lang).status_code == 200
+        assert sherpa.OfflineTts.call_count == 1
+
+    @pytest.mark.parametrize("lang", ["deu", "fr_FR", "es", "ind"])
+    def test_strict_server(self, sherpa, post, lang):
+        response = post(lang=lang, options={"strict_language": True})
+        assert response.status_code == 422
+        assert "-supertonic instead" in response.json()["detail"]
+        sherpa.OfflineTts.assert_not_called()
+
+    def test_missing_model_is_a_fault_of_the_server(self, tmp_path, sherpa, post):
+        response = post(lang="kor")
+        assert response.status_code == 500
+        assert "downloads are off" in response.json()["detail"]
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("results, status", [
+        ([_audio(), _audio()], 200),
+        ([_audio([]), _audio()], 422),
+        ([_audio(), _audio([], 0)], 422),
+        ([_audio(), _audio([float("nan")])], 500),
+        ([_audio(), _audio([0.5], 0)], 500),
+        ([_audio(), _audio(sample_rate=22050)], 500),
+    ])
+    def test_status_tells_unspeakable_text_from_a_fault(self, tmp_path, sherpa, post, results, status):
+        _stage(_default_dir(tmp_path, "kor"), "kor")
+        sherpa.OfflineTts.return_value.generate.side_effect = results
+        response = post("One. Two.", lang="kor")
+        assert response.status_code == status
+        assert (response.headers["content-type"] == "audio/wav") is (status == 200)
+
+    @pytest.mark.parametrize("lang", ["eng", "eng-kitten"])
+    def test_missing_words(self, tmp_path, post, lang):
+        _stage(_default_dir(tmp_path, lang), lang)
+        _stage_english(tmp_path / "models")
+        assert "X-Sherox-Missing-Words" not in post(lang=lang).headers
+        response = post("Hello Zürich, Sherox!", lang=lang)
+        assert response.status_code == 200
+        assert response.headers["X-Sherox-Missing-Words"] == "Z%C3%BCrich,Sherox"
+        assert len(post("hello " + " ".join(f"x{i}" for i in range(999)), lang=lang)
+                   .headers["X-Sherox-Missing-Words"].split(",")) == 50
+        assert post("Sherox!", lang=lang).status_code == 422
+
+    def test_own_words(self, tmp_path, post):
+        (tmp_path / "words.txt").write_text("Sherox || h")
+        for voice in ("eng", "kor"):        # the words are for the English voices only
+            _stage(_default_dir(tmp_path, voice), voice)
+        _stage_english(tmp_path / "models")
+        for voice in ("eng", "kor"):
+            response = post("Sherox", lang=voice, options={"lexicon": str(tmp_path / "words.txt")})
+            assert response.status_code == 200
+            assert "X-Sherox-Missing-Words" not in response.headers
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
+
+class TestMain:
+    def test_options(self, tmp_path):
+        words = tmp_path / "words.txt"
+        words.touch()
+        with patch("sys.argv", ["sherox.tts_server", "--no-download", "--strict-lang",
+                                "--lexicon", str(words)]), \
+             patch.object(tts_srv.uvicorn, "run") as run:
+            tts_srv.main()
+        cache = run.call_args.args[0].state.tts_cache
+        assert (cache.no_download, cache.strict_language, cache.lexicon) == (True, True, str(words))
+
+    def test_missing_dictionary_is_an_error_at_the_start(self, tmp_path):
+        with patch("sys.argv", ["sherox.tts_server", "--lexicon", str(tmp_path / "words.txt")]), \
+             patch.object(tts_srv.uvicorn, "run") as run, pytest.raises(SystemExit) as exit_info:
+            tts_srv.main()
+        assert exit_info.value.code == 1
+        run.assert_not_called()
+
 
 class TestParseServerArgs:
     def test_defaults(self):

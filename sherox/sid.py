@@ -50,7 +50,9 @@ from .utils import download_file as _download_file
 from .utils import render_mic_level as _render_mic_level
 from .utils import clear_line, print_errors
 from .utils import run_cli as _run_cli
-from .audio import SAMPLE_RATE, load_audio, mic_stream, resample_stream
+from .audio import (
+    SAMPLE_RATE, add_channel_arg, channel_count, load_audio, mic_stream, resample_stream,
+)
 from .config import Config as _AsrConfig, SidConfig
 
 _console = Console()
@@ -325,10 +327,21 @@ def enroll_speaker_mic(
     enroll_speaker(name, wav_paths, speaker_file)
 
 
-def _load_wav_flat(path: str) -> Tuple[np.ndarray, int]:
+def _load_wav_flat(path: str, channel: int | str = SidConfig.channel) -> Tuple[np.ndarray, int]:
     """Load an audio file and return (float32 mono samples, sample_rate)."""
     with print_errors():
-        return load_audio(path, info=_info), SAMPLE_RATE
+        return load_audio(path, info=_info, channel=channel), SAMPLE_RATE
+
+
+def _load_reference(path: str, channel: int | str) -> Tuple[np.ndarray, int]:
+    """Load a recording of the speaker file with the same *channel* as the input.
+
+    A mono one, e.g. from --enroll-mic, has its speaker on its only channel.
+    """
+    with print_errors():
+        if isinstance(channel, int) and channel_count(path) == 1:
+            channel = 0
+    return _load_wav_flat(path, channel)
 
 
 def _build_extractor(cfg: SidConfig):
@@ -344,14 +357,16 @@ def _build_extractor(cfg: SidConfig):
     return sherpa_onnx.SpeakerEmbeddingExtractor(config)
 
 
-def _build_manager(extractor, speakers: Dict[str, List[str]]):
+def _build_manager(
+    extractor, speakers: Dict[str, List[str]], channel: int | str = SidConfig.channel
+):
     sherpa_onnx = _require_sherpa_onnx()
     manager = sherpa_onnx.SpeakerEmbeddingManager(extractor.dim)
     for name, wavs in speakers.items():
         _info(f"Registering '{name}' ({len(wavs)} file(s))…")
         acc = None
         for wav in wavs:
-            samples, sr = _load_wav_flat(wav)
+            samples, sr = _load_reference(wav, channel)
             stream = extractor.create_stream()
             stream.accept_waveform(sample_rate=sr, waveform=samples)
             stream.input_finished()
@@ -381,10 +396,10 @@ def _colour_for(name: str, colour_map: Dict[str, str], next_idx: List[int]) -> s
 
 def run_wav(cfg: SidConfig, speakers: Dict[str, List[str]]) -> None:
     extractor = _build_extractor(cfg)
-    manager = _build_manager(extractor, speakers)
+    manager = _build_manager(extractor, speakers, cfg.channel)
 
     _info(f"Processing: {cfg.wav}\n")
-    samples, sr = _load_wav_flat(cfg.wav)
+    samples, sr = _load_wav_flat(cfg.wav, cfg.channel)
     name = _identify(extractor, manager, samples, sr, cfg.threshold)
     colour = "bright_cyan" if name != "unknown" else "yellow"
     _console.print(f"{_PREFIX}[bold {colour}]{escape(name)}[/bold {colour}]")
@@ -392,7 +407,7 @@ def run_wav(cfg: SidConfig, speakers: Dict[str, List[str]]) -> None:
 
 def run_mic(cfg: SidConfig, speakers: Dict[str, List[str]]) -> None:
     extractor = _build_extractor(cfg)
-    manager = _build_manager(extractor, speakers)
+    manager = _build_manager(extractor, speakers, cfg.channel)
 
     vad = build_vad(_make_sid_vad_cfg(
         cfg.vad_model, cfg.vad_threshold, cfg.vad_min_silence_duration,
@@ -477,6 +492,7 @@ def parse_args() -> argparse.Namespace:
         metavar="PATH",
         help="Text file with 'name /path/to/ref.wav' entries (one per line)",
     )
+    add_channel_arg(parser, default=SidConfig.channel, files="--wav and of the reference files")
     parser.add_argument(
         "--model",
         default=f"models/{_MODEL_FILE}",
@@ -529,6 +545,9 @@ def _main_impl() -> None:
             _error("--enroll requires a NAME followed by at least one WAV file.")
         name, *wavs = args.enroll
         enroll_speaker(name, wavs, args.speaker_file)
+        if args.channel != SidConfig.channel:
+            _info(f"The speaker file does not keep the channel: pass --channel {args.channel} "
+                  "with --wav and --mic, too.")
         return
 
     if args.enroll_mic:
@@ -562,6 +581,7 @@ def _main_impl() -> None:
         vad_model=vad_model,
         wav=args.wav or "",
         show_mic_level=not args.no_mic_level,
+        channel=args.channel,
     )
 
     speakers = _load_speaker_file(args.speaker_file)

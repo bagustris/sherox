@@ -7,10 +7,16 @@ Usage:
     # Custom host/port, more ONNX threads:
     sherox.tts_server --host 0.0.0.0 --port 8100 --threads 2
 
+    # Without network access, and without replacing old voices:
+    sherox.tts_server --no-download --strict-lang
+
 API endpoints:
     GET  /health       -> {"status": "ok", "languages_loaded": [...]}
     POST /synthesize    -> JSON {"text": "...", "lang": "eng", "speed": 1.0, "speaker_id": 0}
-                          -> WAV audio (audio/wav)
+                          -> WAV audio (audio/wav). Headers: X-Sherox-Voice is the
+                             voice that was used (deu-supertonic for "deu"),
+                             X-Sherox-Missing-Words the words that it probably left out
+                             (percent-encoded UTF-8, separated by commas)
 
 TTS backends are built lazily per language on first request and cached for
 the lifetime of the process (mirrors sherox.tts's own CLI caching and
@@ -26,6 +32,7 @@ import logging
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import soundfile
 
@@ -44,8 +51,9 @@ except ImportError as _e:  # pragma: no cover
 
 from . import AudioError, ConfigError
 from .config import TtsConfig
-from .tts import _normalize_language, build_tts, check_language, synthesise_to_file
-from .utils import run_cli as _run_cli
+from .tts import add_voice_args, build_tts, check_text, missing_words, missing_words_warning
+from .tts import resolve_voice, synthesise_to_file, takes_lexicon
+from .utils import _error, run_cli as _run_cli
 
 logger = logging.getLogger(__name__)
 
@@ -68,22 +76,34 @@ class _TtsCache:
     contention.
     """
 
-    def __init__(self, project_dir: Path, num_threads: int) -> None:
+    def __init__(
+        self, project_dir: Path, num_threads: int, no_download: bool = False,
+        strict_language: bool = False, lexicon: str = "",
+    ) -> None:
         self.project_dir = project_dir
         self.num_threads = num_threads
+        self.no_download = no_download
+        self.strict_language = strict_language
+        self.lexicon = lexicon
         self._models: dict[str, Any] = {}
         self._lock = threading.Lock()
 
+    def resolve(self, lang: str) -> str:
+        """Return the voice for *lang*, which is the key in the cache; else ConfigError."""
+        return resolve_voice(lang, strict=self.strict_language, warn=logger.warning)
+
     def get(self, lang: str):
-        lang = _normalize_language(lang)
-        if lang not in self._models:
+        voice = self.resolve(lang)
+        if voice not in self._models:
             with self._lock:
-                if lang not in self._models:
+                if voice not in self._models:
                     cfg = TtsConfig(
-                        model_dir="", language=lang, num_threads=self.num_threads,
+                        model_dir="", language=voice, num_threads=self.num_threads,
+                        no_download=self.no_download,
+                        lexicon=self.lexicon if takes_lexicon(voice) else "",
                     )
-                    self._models[lang] = build_tts(cfg, self.project_dir)
-        return self._models[lang]
+                    self._models[voice] = build_tts(cfg, self.project_dir)
+        return self._models[voice]
 
     def loaded_languages(self) -> list[str]:
         return sorted(self._models.keys())
@@ -91,15 +111,17 @@ class _TtsCache:
 
 # ── App factory ───────────────────────────────────────────────────────────────
 
-def _create_app(project_dir: Path, num_threads: int) -> FastAPI:
+def _create_app(project_dir: Path, num_threads: int, **options: Any) -> FastAPI:
+    """*options*: see :class:`_TtsCache`."""
     app = FastAPI(title="sherox TTS server", version="0.1.0")
-    app.state.tts_cache = _TtsCache(project_dir, num_threads)
+    app.state.tts_cache = _TtsCache(project_dir, num_threads, **options)
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Sherox-Voice", "X-Sherox-Missing-Words"],
     )
     app.include_router(router)
     return app
@@ -122,8 +144,8 @@ async def synthesize(request: Request):
     """Synthesize `text` and return WAV audio.
 
     Body: {"text": str, "lang": str = "eng", "speed": float = 1.0, "speaker_id": int = 0}
-    Status 422 for anything else, for an unsupported language, and for a text of
-    which the voice can speak nothing.
+    Status 422 for anything else, for an unsupported language, and for a text that
+    is blank or of which the voice can speak nothing; 500 if the voice fails.
     """
     # Not a FastAPI body parameter: that rejects JSON sent without its Content-Type.
     try:
@@ -131,18 +153,20 @@ async def synthesize(request: Request):
     except ValidationError as exc:
         detail = exc.errors(include_url=False, include_context=False, include_input=False)
         raise HTTPException(status_code=422, detail=detail) from exc
-    try:
-        check_language(body.lang)
-    except ConfigError as exc:
+    cache: _TtsCache = request.app.state.tts_cache
+    try:                            # before a voice is loaded
+        check_text(body.text)
+        voice = cache.resolve(body.lang)
+    except (AudioError, ConfigError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    cache: _TtsCache = request.app.state.tts_cache
     loop = asyncio.get_event_loop()
 
     try:
-        tts = await loop.run_in_executor(None, cache.get, body.lang)
+        tts = await loop.run_in_executor(None, cache.get, voice)
+        missing = missing_words(tts, body.text)
         cfg = TtsConfig(
-            model_dir="", language=body.lang, speaker_id=body.speaker_id, speed=body.speed,
+            model_dir="", language=voice, speaker_id=body.speaker_id, speed=body.speed,
             output="", play=False, no_save=True, num_threads=cache.num_threads,
         )
         samples, sample_rate = await loop.run_in_executor(
@@ -155,9 +179,14 @@ async def synthesize(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    headers = {"X-Sherox-Voice": voice}
+    if missing:
+        logger.warning(missing_words_warning(missing))
+        # Most servers and clients limit the size of the headers.
+        headers["X-Sherox-Missing-Words"] = ",".join(quote(word) for word in missing[:50])
     buf = io.BytesIO()
     soundfile.write(buf, samples, samplerate=sample_rate, format="WAV")
-    return Response(content=buf.getvalue(), media_type="audio/wav")
+    return Response(content=buf.getvalue(), media_type="audio/wav", headers=headers)
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -173,6 +202,7 @@ def parse_server_args() -> argparse.Namespace:
                         help="Host address to listen on")
     parser.add_argument("--port", type=int, default=8100,
                         help="Port to listen on")
+    add_voice_args(parser)
     parser.add_argument("--log-level", default="info",
                         choices=["debug", "info", "warning", "error"],
                         help="Uvicorn log level")
@@ -186,7 +216,12 @@ def main() -> None:
 def _main_impl() -> None:
     args = parse_server_args()
     project_dir = Path(__file__).resolve().parent.parent
-    app = _create_app(project_dir, args.threads)
+    if args.lexicon and not Path(args.lexicon).is_file():
+        _error(f"Pronunciation dictionary not found: {args.lexicon}")
+    app = _create_app(
+        project_dir, args.threads, no_download=args.no_download,
+        strict_language=args.strict_lang, lexicon=args.lexicon,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
 
 

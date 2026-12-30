@@ -15,6 +15,7 @@ import pytest
 import soundfile as sf
 
 from sherox import AudioError, ConfigError
+from sherox.audio import load_audio
 from sherox.audio_features import AudioFeatureExtractor, read_segment
 from sherox.bundle import OnnxBundle, load_audio_spec, load_spec
 from sherox.config import PredictConfig
@@ -401,6 +402,56 @@ class TestCli:
             model.predict_proba(features), atol=1e-5,
         )
         assert rows[0]["start"] == "0.1" and rows[1]["end"] == ""
+
+    def _segment(self, wav, table):
+        """Run sherox.segment with a VAD that finds speech from 0.25 to 1.25 s."""
+        from types import SimpleNamespace
+
+        import sherox.segment as segment_module
+
+        found = [SimpleNamespace(start=4000, samples=np.zeros(16000))]
+        vad = SimpleNamespace(
+            accept_waveform=lambda chunk: None, flush=lambda: None,
+            empty=lambda: not found, pop=lambda: found.pop(), front=found[0])
+        with patch.object(sys, "argv", ["sherox.segment", "--wav", str(wav), "--csv", str(table)]), \
+             patch.object(segment_module, "_resolve_vad", return_value=""), \
+             patch.object(segment_module, "build_vad", return_value=vad):
+            segment_module.main()
+
+    @pytest.mark.parametrize("channel, pitch", [(0, 115), (1, 265)])
+    def test_channel_selected_before_segmentation(
+            self, bundle_dir, model, smile, tmp_path, capsys, channel, pitch):
+        """The workflow in SEGMENT_MODEL.md, from a 48 kHz interview to predictions."""
+        interview, speaker = tmp_path / "interview.wav", tmp_path / "speaker.wav"
+        both = [voice(115, 2, rate=48000), voice(265, 2, rate=48000)]
+        sf.write(interview, np.column_stack(both), 48000)
+        sf.write(speaker, load_audio(str(interview), RATE, channel=channel), RATE)
+        table = tmp_path / "segments.csv"
+        self._segment(speaker, table)
+        assert "with all its channels" not in " ".join(capsys.readouterr().out.split())
+        run_cli("--model-dir", bundle_dir, "--segments", table)
+        [row] = json.loads(capsys.readouterr().out)["predictions"]
+        assert (row["file"], row["start"], row["end"]) == (str(speaker), "0.250000", "1.250000")
+        features = smile.process_file(str(speaker), start=0.25, end=1.25)
+        np.testing.assert_allclose(
+            list(row["probabilities"].values()), model.predict_proba(features)[0], atol=1e-5)
+
+        expected = smile(voice(pitch, seed=1), RATE).reshape(1, -1)
+        assert np.argmax(list(row["probabilities"].values())) == np.argmax(
+            model.predict_proba(expected)[0])
+
+    @pytest.mark.parametrize("rate, channels, message", [
+        (RATE, 2, "expected mono audio, got 2 channels"), (48000, 1, "got 48000 Hz")])
+    def test_prediction_stays_strict_about_segmented_files(
+            self, bundle_dir, tmp_path, capsys, rate, channels, message):
+        wav, table = tmp_path / "a.wav", tmp_path / "segments.csv"
+        sf.write(wav, np.column_stack([voice(115, 2, rate=rate)] * channels), rate)
+        self._segment(wav, table)
+        out = " ".join(capsys.readouterr().out.split())
+        assert ("with all its channels" in out) is (channels > 1)
+        with pytest.raises(SystemExit):
+            run_cli("--model-dir", bundle_dir, "--segments", table)
+        assert message in " ".join(capsys.readouterr().err.split())
 
     def test_one_bad_file_writes_nothing(self, bundle_dir, wavs, tmp_path, capsys):
         out = tmp_path / "out.json"

@@ -1,0 +1,69 @@
+# Checks that sherox.predict reproduces the predictions of Nkululeko from its ONNX bundles.
+# Both sides are pinned: Nkululeko by commit and by its hashed lock file, sherox by uv.lock.
+name: Nkululeko interoperability
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    paths:
+      - .github/workflows/interop.yml
+      - interop/**
+      - sherox/__init__.py
+      - sherox/audio_features.py
+      - sherox/bundle.py
+      - sherox/config.py
+      - sherox/hub.py
+      - sherox/predict.py
+      - sherox/utils.py
+      - pyproject.toml
+      - uv.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Head of felixbur/nkululeko#508. When it is merged, use the merge commit.
+  NKULULEKO_COMMIT: 3a7774a8c0e7844b89e27da90cb74e1c0a2c4442
+
+jobs:
+  bundles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: felixbur/nkululeko
+          ref: ${{ env.NKULULEKO_COMMIT }}
+          path: upstream
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Install the dependencies of Nkululeko
+        run: |
+          uv venv train
+          uv pip install --python train --require-hashes --only-binary :all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            --index-strategy unsafe-best-match \
+            -r upstream/requirements-test.lock
+
+      - name: Install sherox without training frameworks
+        run: |
+          uv sync --locked --extra predict-audio
+          uv pip install pytest==9.2.0
+
+      - name: Train, export and predict with Nkululeko
+        run: train/bin/python interop/export_nkululeko.py upstream bundles
+
+      - name: Predict with sherox
+        run: .venv/bin/python -m pytest -v interop/test_nkululeko.py
+        env:
+          BUNDLES: bundles

@@ -38,8 +38,20 @@ sherox.sid --mic \
   --model models/wespeaker_en_voxceleb_CAM++_LM.onnx
 ```
 
+Recordings with a speaker on each channel:
+
+```bash
+sherox.sid --wav interview.wav --channel 1 --speaker-file speakers.txt
+```
+
+`--channel` (default `0`, the first channel) applies to the input and to the recordings in the
+speaker file, so that both are treated alike. A mono recording in the speaker file is used
+with every channel number. The speaker file does not store the channel.
+
 ## Related Options
 
+- `--channel CHANNEL`: a number, `mix` or `strict`; see the
+  [README](README.md#files-with-several-channels)
 - `--speaker-file PATH`
 - `--model PATH`
 - `--threshold FLOAT`

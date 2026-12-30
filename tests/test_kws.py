@@ -486,10 +486,9 @@ def test_run_wav_feeds_silence_after_the_last_word(tmp_path, capsys):
     assert "[00:00:01] keyword: LIGHT UP" in capsys.readouterr().out      # not after the end
 
 
-def test_run_wav_mixes_and_resamples(tmp_path, capsys):
-    """Only the first channel was used, so a keyword on the second one was not heard."""
+def test_run_wav_resamples_the_first_channel(tmp_path, capsys):
     voice = np.sin(np.arange(44100) * 0.05)
-    sf.write(tmp_path / "a.wav", np.column_stack([np.zeros_like(voice), voice]), 44100)
+    sf.write(tmp_path / "a.wav", np.column_stack([voice, np.zeros_like(voice)]), 44100)
     spotter = MagicMock()
     spotter.is_ready.return_value = False
     spotter.keyword_spotter.get_result.return_value = MagicMock(keyword="")
@@ -498,7 +497,7 @@ def test_run_wav_mixes_and_resamples(tmp_path, capsys):
     assert {rate for rate, _ in fed} == {16000}
     samples = np.concatenate([chunk for _, chunk in fed])
     assert np.abs(samples[16000:]).max() < 0.01                   # one second, then silence
-    assert np.abs(samples).max() > 0.4
+    assert np.abs(samples).max() > 0.9
     assert "2 channels" in capsys.readouterr().out
 
 
