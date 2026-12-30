@@ -369,7 +369,11 @@ flagged 4.1% of the matching transcripts.
 
 **Not evaluated:** Japanese boundaries, morae and mismatch detection (no
 hand-labelled Japanese data was available; six recordings were only checked by
-hand), Indonesian against hand-set boundaries, spontaneous, noisy, child or learner
+hand: the free label sets [jsut-label](https://github.com/sarulab-speech/jsut-label),
+[jsut-lab](https://github.com/r9y9/jsut-lab) and
+[jvs_hiho](https://github.com/Hiroshiba/jvs_hiho) take their times from the Julius
+aligner, and the hand-corrected part of the Corpus of Spontaneous Japanese needs a
+licence), Indonesian against hand-set boundaries, spontaneous, noisy, child or learner
 speech, and pronunciation assessment.
 The training data of the PocketSphinx model is not documented, so it may include
 TIMIT. The thresholds were chosen for the default English model; with another
