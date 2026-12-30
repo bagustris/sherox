@@ -49,7 +49,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .audio import load_audio
+from .audio import add_channel_arg, load_audio
 from .config import WakeConfig
 from .utils import _info, _error, print_errors, run_cli as _run_cli
 
@@ -172,7 +172,7 @@ def run_mic(model, cfg: WakeConfig) -> None:
 def run_wav(model, cfg: WakeConfig) -> None:
     """Feed a WAV file through *model* and print wake-word hits."""
     with print_errors():
-        audio = load_audio(cfg.wav, _SAMPLE_RATE, info=_info)
+        audio = load_audio(cfg.wav, _SAMPLE_RATE, info=_info, channel=cfg.channel)
 
     chunk_samples = int(_SAMPLE_RATE * cfg.chunk_size)
     offset = 0
@@ -215,6 +215,7 @@ def parse_args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--mic", action="store_true", help="Stream from microphone")
     mode.add_argument("--wav", metavar="PATH", help="Scan a WAV file")
+    add_channel_arg(parser, default=WakeConfig.channel)
 
     parser.add_argument(
         "--model", metavar="PATH", action="append", required=True,
@@ -251,6 +252,7 @@ def _main_impl() -> None:
         threshold=args.threshold,
         debounce=args.debounce,
         chunk_size=args.chunk_size,
+        channel=args.channel,
     )
     if args.wav:
         cfg.wav = args.wav  # type: ignore[attr-defined]

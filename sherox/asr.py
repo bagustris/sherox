@@ -120,6 +120,7 @@ from .asr_engine import (
 from .utils import download_file, extract_archive, print_errors
 from .utils import run_cli as _run_cli
 from .audio import (
+    add_channel_arg,
     denoise_gen,
     mic_stream,
     pipe_stream,
@@ -218,6 +219,7 @@ def parse_args() -> argparse.Namespace:
             "Example: arecord -f S16_LE -r 16000 -c 1 | sherox.asr --pipe"
         ),
     )
+    add_channel_arg(parser, default="mix")
 
     parser.add_argument(
         "--model-dir",
@@ -1135,9 +1137,9 @@ def _validate_punct(punct_model: str, project_dir: Path) -> str:
     return str(punct_dir)
 
 
-def _validate_wav(path: str, sample_rate: int) -> None:
+def _validate_wav(path: str, sample_rate: int, channel: int | str = "mix") -> None:
     with print_errors():
-        file_rate = probe_audio(path, _info)
+        file_rate = probe_audio(path, _info, channel)
     if file_rate != sample_rate:
         _info(f"Audio is {file_rate} Hz; resampling to {sample_rate} Hz.")
 
@@ -1216,6 +1218,7 @@ def _main_impl() -> None:
         no_color=args.no_color,
         json_output=args.json_output,
         debug_latency=args.debug_latency,
+        channel=args.channel,
     )
 
     global _json_mode
@@ -1240,7 +1243,7 @@ def _main_impl() -> None:
 
     if args.wav:
         for wav_path in args.wav:
-            _validate_wav(wav_path, cfg.sample_rate)
+            _validate_wav(wav_path, cfg.sample_rate, cfg.channel)
     elif not args.pipe:
         _validate_mic()
 
@@ -1307,7 +1310,10 @@ def _main_impl() -> None:
 
         for index, wav_path in enumerate(args.wav):
             _info(f"Transcribing: {wav_path}\n")
-            audio = read_wav(wav_path, target_sr=cfg.sample_rate, chunk_size=cfg.chunk_size)
+            audio = read_wav(
+                wav_path, target_sr=cfg.sample_rate, chunk_size=cfg.chunk_size,
+                channel=cfg.channel,
+            )
             if cfg.denoise:
                 audio = denoise_gen(audio, cfg.sample_rate)
 

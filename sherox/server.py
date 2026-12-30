@@ -36,7 +36,7 @@ from typing import Any, AsyncIterator, Iterator
 import numpy as np
 
 try:
-    from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
+    from fastapi import FastAPI, File, Form, Request, UploadFile, WebSocket, WebSocketDisconnect
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import JSONResponse
     from fastapi.routing import APIRouter
@@ -48,7 +48,7 @@ except ImportError as _e:  # pragma: no cover
         "Run: pip install 'sherox[server]'"
     ) from _e
 
-from . import AudioError
+from . import AudioError, ConfigError
 from .asr import _engine_model_type, _select_model, _uses_offline
 from .asr import _validate_model as _asr_validate_model
 from .asr import _validate_vad as _asr_validate_vad
@@ -60,7 +60,7 @@ from .asr_engine import (
     check_vad_rate,
     warmup_offline_recognizer,
 )
-from .audio import load_audio
+from .audio import load_audio, parse_channel
 from .config import Config
 from .streaming import _flush_tail, _run_asr, _run_asr_online
 from .utils import print_errors
@@ -156,6 +156,7 @@ def _create_app(cfg: Config, project_dir: Path) -> FastAPI:
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Sherox-Channel"],
     )
     app.include_router(router)
 
@@ -180,21 +181,26 @@ async def health(request: Request):
 
 
 @router.post("/transcribe")
-async def transcribe(request: Request, file: UploadFile = File(...)):
-    """Transcribe an uploaded audio file (WAV, FLAC, OGG, MP3…).
+async def transcribe(
+    request: Request, file: UploadFile = File(...), channel: str = Form("mix")
+):
+    """Transcribe an uploaded audio file (WAV, FLAC, OGG, MP3…) of any sample rate.
 
-    Any sample rate and channel count; the channels are mixed to mono.
-    Returns ``{"text": "<transcription>"}`` on success, and status 422 with
-    ``{"error": "..."}`` for a file that is empty or not audio.
+    The optional form field `channel` tells what to use of several channels: "mix"
+    averages them, a number selects one (0 is the first), and "strict" accepts only mono.
+    Returns ``{"text": "<transcription>"}`` on success, with the selection in the
+    X-Sherox-Channel header, and status 422 with ``{"error": "..."}`` for a file that is
+    empty, not audio, or without that channel.
     """
     asr: _AppState = request.app.state.asr
     raw = await file.read()
     loop = asyncio.get_event_loop()
     try:
-        text = await loop.run_in_executor(None, lambda: _transcribe_bytes(raw, asr))
-    except AudioError as exc:
+        selected = parse_channel(channel)
+        text = await loop.run_in_executor(None, lambda: _transcribe_bytes(raw, asr, selected))
+    except (AudioError, ConfigError) as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
-    return {"text": text}
+    return JSONResponse({"text": text}, headers={"X-Sherox-Channel": str(selected)})
 
 
 @router.websocket("/ws")
@@ -230,10 +236,10 @@ def _int16_to_float32(data: bytes) -> np.ndarray:
     return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
 
 
-def _transcribe_bytes(raw: bytes, asr: _AppState) -> str:
+def _transcribe_bytes(raw: bytes, asr: _AppState, channel: int | str = "mix") -> str:
     """Decode uploaded audio bytes and run ASR. Runs in a thread-pool executor."""
     sample_rate = asr.cfg.sample_rate
-    samples = load_audio(raw, sample_rate)
+    samples = load_audio(raw, sample_rate, channel=channel)
     if asr.mode == "online":
         with asr.online_thread_lock:
             return _run_asr_online(asr.recognizer, samples, sample_rate)

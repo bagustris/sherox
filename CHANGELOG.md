@@ -64,9 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - WAV, FLAC, OGG and MP3 files of any sample rate and channel count in `sherox.asr`,
   `sherox.segment`, `sherox.align`, `sherox.kws`, `sherox.wake`, `sherox.lid`,
-  `sherox.sid` and the ASR servers. Channels are mixed to mono with a notice; stereo
-  was an error, or only the first channel was used. `sherox.predict` still accepts
-  exactly what its bundle declares.
+  `sherox.sid` and the ASR servers. `sherox.predict` still accepts exactly what its
+  bundle declares.
+- `--channel` in the same commands, and a `channel` form field for `POST /transcribe`:
+  what to use of files with several channels. A number selects one (`0` is the first),
+  `mix` averages them, and `strict` accepts only mono. `mix` is the default for ASR,
+  segmentation and alignment, where stereo was an error, and for the servers; `0` for
+  `sherox.kws`, `sherox.wake`, `sherox.lid` and `sherox.sid`, as before. A notice tells
+  what is used, on stderr for JSON output (#32).
 - `sherox.server`: a WebSocket client can send `{"type": "stop"}` to get the text of
   its last words, followed by `{"type": "done"}`. The demo page does this.
 - `sherox.segment --csv PATH`: writes the segments of a file as a table with the

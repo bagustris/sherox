@@ -35,8 +35,29 @@ Explicit Ten-VAD variant:
 sherox.segment --wav audio.wav --vad-model ten-vad --ten-vad-model ten-vad.onnx
 ```
 
+## One channel of a recording for `sherox.predict`
+
+`--csv` writes the times of the segments together with the name of the *input* file, and
+`sherox.predict --segments` opens that file again. It accepts only mono files at the sample
+rate that its model was trained with, so select the channel and the rate *before*
+segmentation. For the first speaker of a stereo interview and a 16 kHz bundle:
+
+```bash
+ffmpeg -i interview.wav -af 'pan=mono|c0=c0' -ar 16000 speaker1.wav
+sherox.segment --wav speaker1.wav --csv segments.csv
+sherox.predict --model-dir ./bundle --segments segments.csv
+```
+
+Use `c0=c1` for the second channel. The times are the same as in the interview.
+
+`--channel 1` alone is not enough here: it only selects what `sherox.segment` listens to, and
+the table still refers to the stereo file. The clips of `--output-dir` are mono. To predict on
+them, use `sherox.predict --audio` instead of the table, whose times belong to the input file.
+
 ## Related Options
 
+- `--channel CHANNEL`: what to use of a file with several channels: a number (`0` is the
+  first), `mix` (default) or `strict`; see the [README](README.md#files-with-several-channels)
 - `--vad-model {silero,ten-vad}`
 - `--ten-vad-model {ten-vad.onnx,ten-vad.int8.onnx}`
 - `--threshold`

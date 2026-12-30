@@ -77,7 +77,9 @@ are errors.
 
 `--segments` takes a CSV with the column `file` and optionally `start` and `end`,
 and predicts once per row. Other columns are ignored with a warning.
-`sherox.segment --wav audio.wav --csv segments.csv` writes such a table. The column
+`sherox.segment --wav audio.wav --csv segments.csv` writes such a table. For recordings with
+several channels, [select one first](SEGMENT_MODEL.md#one-channel-of-a-recording-for-sheroxpredict).
+The column
 `file` may also be called `source_file`, as in tables written by `audiokit`.
 
 - Times are seconds (`1.25`) or pandas times as in Nkululeko's segmented CSV files

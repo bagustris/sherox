@@ -52,7 +52,7 @@ from .alignment import (
     split_words,
 )
 from .alignment import japanese
-from .audio import SAMPLE_RATE, load_audio
+from .audio import SAMPLE_RATE, add_channel_arg, load_audio
 from .utils import run_cli as _run_cli, write_stdout, write_text_atomic
 
 # No markup: messages contain transcript words and "sherox[align]".
@@ -82,6 +82,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--wav", required=True, metavar="PATH", help="Audio file")
+    add_channel_arg(parser, default="mix")
     parser.add_argument(
         "--transcript", required=True, metavar="PATH",
         help="UTF-8 text file with the transcript of the audio",
@@ -161,7 +162,7 @@ def run_alignment(args: argparse.Namespace) -> AlignmentResult:
         _error(f"--units mora is only available for Japanese, not '{args.language}'")
     segment = is_japanese and not args.pretokenized
     transcript = load_transcript(args.transcript, unwrap_japanese=segment)
-    audio = load_audio(args.wav, info=_info)
+    audio = load_audio(args.wav, info=_info, channel=args.channel)
     words = japanese.segment(transcript) if segment else split_words(transcript)
     if is_japanese and not args.model_dir:
         japanese.check_dictionary(words)      # before the default model is downloaded

@@ -1080,6 +1080,7 @@ class TestMain:
             no_color=False,
             json_output=False,
             debug_latency=False,
+            channel="mix",
             no_save_transcript=False,
         )
         return args

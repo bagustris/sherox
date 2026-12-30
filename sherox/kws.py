@@ -45,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .audio import load_audio, mic_stream, resample_stream
+from .audio import add_channel_arg, load_audio, mic_stream, resample_stream
 from .config import KwsConfig
 from .utils import _error, _info, clear_line, download_file, extract_archive, print_errors, render_mic_level
 from .utils import run_cli as _run_cli
@@ -239,7 +239,7 @@ def run_mic(spotter, cfg: KwsConfig) -> None:
 def run_wav(spotter, cfg: KwsConfig) -> None:
     """Feed a WAV file through *spotter* and print keyword hits."""
     with print_errors():
-        audio = load_audio(cfg.wav, cfg.sample_rate, info=_info)
+        audio = load_audio(cfg.wav, cfg.sample_rate, info=_info, channel=cfg.channel)
 
     # The model needs some audio after a keyword before it reports it.
     duration = len(audio)
@@ -295,6 +295,7 @@ def parse_args() -> argparse.Namespace:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--mic", action="store_true", help="Stream from microphone")
     mode.add_argument("--wav", metavar="PATH", help="Spot keywords in a WAV file")
+    add_channel_arg(parser, default=KwsConfig.channel)
 
     kw_src = parser.add_mutually_exclusive_group(required=True)
     kw_src.add_argument(
@@ -387,6 +388,7 @@ def _main_impl() -> None:
         num_trailing_blanks=args.num_trailing_blanks,
         show_mic_level=not args.no_mic_level,
         verbose=args.verbose,
+        channel=args.channel,
     )
     if args.wav:
         cfg.wav = args.wav  # type: ignore[attr-defined]
