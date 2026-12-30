@@ -1,5 +1,6 @@
 """Tests for the CTC forced-alignment backend (no real model required)."""
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -385,8 +386,84 @@ class TestLanguageNormalization:
     def test_japanese_variants(self, code):
         assert ctc.normalize_language(code) == "ja"
 
+    @pytest.mark.parametrize("code", ["id", "ID", "id_ID", "ind", "Indonesian"])
+    def test_indonesian_variants(self, code):
+        assert ctc.normalize_language(code) == "id"
+
     def test_other_language_unchanged(self):
         assert ctc.normalize_language("pt_BR") == "pt-br"
+
+
+class TestDefaultModels:
+    def test_every_file_is_pinned_to_a_commit(self):
+        for model in ctc.DEFAULT_MODELS.values():
+            assert {"model.onnx", "vocab.json"} <= set(model.files)
+            for url in model.files.values():
+                assert re.search(r"/resolve/[0-9a-f]{40}/", url)
+
+    def test_models_do_not_share_a_directory(self):
+        names = [model.dir_name for model in ctc.DEFAULT_MODELS.values()]
+        assert len(set(names)) == len(names)
+
+
+class TestIndonesian:
+    """``--language id`` with the default model's (letters-only) vocabulary."""
+
+    VOCAB = {**{c: i for i, c in enumerate("mhreza|kgsxlfbvncdpotywiju")},
+             "[UNK]": 26, "[PAD]": 27}
+
+    def _backend(self, tmp_path, monkeypatch, heard, language="id"):
+        """The default Indonesian model, "downloaded", which hears ``heard``."""
+        monkeypatch.setenv("SHEROX_CACHE_DIR", str(tmp_path / "cache"))
+        urls = []
+
+        def fake_download(url, dest, to_stderr=False):
+            urls.append(url)
+            Path(dest).write_text(json.dumps(self.VOCAB if "vocab" in url else {}))
+
+        path = [self.VOCAB["[PAD]"]]
+        for ch in heard:
+            path += [self.VOCAB["|" if ch == " " else ch], self.VOCAB["[PAD]"]]
+        with patch.object(ctc, "_download_file", fake_download), \
+                patch.object(ctc, "_require_onnxruntime", return_value=_fake_ort([0])):
+            be = CtcOnnxBackend(language=language)
+        be._session = SimpleNamespace(
+            run=lambda *_: [_emissions(path, V=len(self.VOCAB))[None]])
+        be._input_name = "input_values"
+        assert all("indonesian" in url for url in urls)
+        return be, np.zeros(400 + 320 * (len(path) - 1), np.float32)
+
+    @pytest.mark.parametrize("language", ["id", "Indonesian"])
+    def test_default_model_is_selected(self, tmp_path, monkeypatch, language):
+        be, _ = self._backend(tmp_path, monkeypatch, "a", language)
+        assert be.is_default_model and be.model_name == "wav2vec2-large-xlsr-indonesian"
+        assert be.model_dir == tmp_path / "cache" / "wav2vec2-large-xlsr-indonesian-onnx"
+        with pytest.raises(ConfigError, match="not supported"):
+            be.align(np.zeros(1600, np.float32), 16000, ["a"], "en")
+
+    def test_reduplication_is_one_word(self, tmp_path, monkeypatch):
+        # The model was trained without hyphens and emits "anak-anak" as "anakanak".
+        be, audio = self._backend(tmp_path, monkeypatch, "anakanak itu benar")
+        out = be.align_detailed(audio, 16000, ["Anak-anak", "itu", "benar."], "id",
+                                units="token", diagnostics=True)
+        assert [(w.word, w.status) for w in out.words] == [
+            ("Anak-anak", "aligned"), ("itu", "aligned"), ("benar.", "aligned")]
+        assert out.words[0].end <= out.words[1].start
+        assert out.units.words[0].spoken == "anakanak"
+        assert [u.offset for u in out.units.words[0].units] == [0, 1, 2, 3, 5, 6, 7, 8]
+        assert out.diagnostics.verdict == "ok"
+
+    def test_digits_and_q_are_reported(self, tmp_path, monkeypatch):
+        be, audio = self._backend(tmp_path, monkeypatch, "kuran lima kali")
+        out = be.align_detailed(audio, 16000, ["Qur'an", "5", "kali"], "id", diagnostics=True)
+        assert [w.status for w in out.words] == ["aligned", "unaligned", "aligned"]
+        assert out.diagnostics.verdict == "incomplete"
+        assert [w.unsupported for w in out.diagnostics.words] == [["Q"], ["5"], []]
+
+    def test_mora_units_are_rejected(self, tmp_path, monkeypatch):
+        be, audio = self._backend(tmp_path, monkeypatch, "a")
+        with pytest.raises(ConfigError, match="Mora"):
+            be.align_detailed(audio, 16000, ["a"], "id", units="mora")
 
 
 class TestFrameTiming:

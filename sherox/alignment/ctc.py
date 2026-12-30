@@ -7,7 +7,8 @@ model directory must contain an ``.onnx`` file and a ``vocab.json``
 (``{token: id}``); ``preprocessor_config.json`` is optional (used for
 ``do_normalize``).
 
-Default models exist for English (``wav2vec2-base-960h``) and Japanese
+Default models exist for English (``wav2vec2-base-960h``), Indonesian
+(``wav2vec2-large-xlsr-indonesian``) and Japanese
 (``wav2vec2-japanese-hiragana``); the one for the requested language is
 auto-downloaded to the shared cache.  The Japanese model emits hiragana, so
 words are converted to their reading first (see ``japanese.py``).
@@ -52,6 +53,11 @@ _DEFAULT_MODEL_FILES = {
     "vocab.json": f"{_HF_BASE}/vocab.json",
     "preprocessor_config.json": f"{_HF_BASE}/preprocessor_config.json",
 }
+# 8-bit export of indonesian-nlp/wav2vec2-large-xlsr-indonesian.
+_HF_BASE_ID = (
+    "https://huggingface.co/nauvalwastaken/wav2vec2-large-xlsr-indonesian-onnx/resolve/"
+    "6d496466e44dd1d422fc53a413a39f45a9f66c4a"
+)
 _HF_BASE_JA = (
     "https://huggingface.co/juujika/wav2vec2-japanese-hiragana-onnx/resolve/"
     "abf0bd2a4c52bfcb958f2200508100007712cc09"
@@ -70,6 +76,15 @@ class DefaultModel:
 DEFAULT_LANGUAGE = "en"
 DEFAULT_MODELS = {
     "en": DefaultModel("wav2vec2-base-960h", DEFAULT_MODEL_NAME, _DEFAULT_MODEL_FILES),
+    "id": DefaultModel(
+        "wav2vec2-large-xlsr-indonesian",
+        "wav2vec2-large-xlsr-indonesian-onnx",
+        {
+            "model.onnx": f"{_HF_BASE_ID}/onnx/model_quantized.onnx",
+            "vocab.json": f"{_HF_BASE_ID}/vocab.json",
+            "preprocessor_config.json": f"{_HF_BASE_ID}/preprocessor_config.json",
+        },
+    ),
     "ja": DefaultModel(
         "wav2vec2-japanese-hiragana",
         "wav2vec2-japanese-hiragana-onnx",
@@ -81,7 +96,10 @@ DEFAULT_MODELS = {
     ),
 }
 DEFAULT_LANGUAGES = frozenset(DEFAULT_MODELS)
-_LANGUAGE_ALIASES = {"eng": "en", "english": "en", "en-us": "en", "en-gb": "en"}
+_LANGUAGE_ALIASES = {
+    "eng": "en", "english": "en", "en-us": "en", "en-gb": "en",
+    "ind": "id", "indonesian": "id", "id-id": "id",
+}
 
 _BLANK_CANDIDATES = ("<pad>", "[PAD]", "<blank>", "<blk>", "[blank]")
 _DELIMITER_CANDIDATES = ("|",)
