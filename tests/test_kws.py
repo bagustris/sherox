@@ -410,6 +410,18 @@ class TestMain:
             kws_module.main()
         mock_run.assert_called_once()
 
+    @pytest.mark.parametrize("chunk", ["0", "-1", "0.00001"])
+    def test_chunk_size_without_a_sample_exits(self, tmp_path, capsys, chunk):
+        """The loop over the file never ended."""
+        with patch("sys.argv", [
+            "sherox.kws", "--wav", "a.wav", "--keywords", "hey", "--chunk-size", chunk,
+            "--model-dir", str(tmp_path),
+        ]), \
+        patch.object(kws_module, "_build_spotter", return_value=self._mock_spotter()), \
+        patch.object(kws_module, "run_wav"), pytest.raises(SystemExit):
+            kws_module.main()
+        assert "--chunk-size" in capsys.readouterr().err
+
     def test_main_cleans_up_temp_keywords_file(self, tmp_path):
         """Temp file created from --keywords string must be deleted after main()."""
         model_dir = tmp_path / kws_module._MODEL_NAME

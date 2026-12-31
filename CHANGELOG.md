@@ -211,6 +211,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `a/b`, lost the recording: it is now an error before recording.
 - `sherox.sid` ended with a traceback for a recording of less than ~25 ms; the speaker is
   now `unknown`, and such a reference recording is an error that names the file.
+- `sherox.kws --wav` with `--chunk-size 0` never ended.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
