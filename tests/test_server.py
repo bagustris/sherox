@@ -267,8 +267,10 @@ class TestWebSocketOffline:
         handler = srv._handle_ws_offline
 
         async def observed(*args):
-            await handler(*args)
-            handled.set()
+            try:
+                await handler(*args)
+            finally:        # the test client may cancel it instead
+                handled.set()
 
         with (
             patch.object(srv, "build_vad", return_value=vad),
