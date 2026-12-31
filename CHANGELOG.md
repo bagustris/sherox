@@ -201,6 +201,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sherox.asr --punctuation` always ended with a `RuntimeError` ("The model path is a
   directory"), also with `--punct-model`. `sherox list-models` gave a wrong size for the
   model: it is ~280 MB.
+- `sherox.server`, streaming mode: after 5 minutes of silence in one connection, the next
+  sentence was cut inside its first words (`NIGHTFA`, `LL`).
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
