@@ -206,6 +206,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sherox.tts --output` with a new folder, or without the extension of an audio format,
   ended with a traceback after the synthesis. The folder is now created, and the
   extension is checked before a model is loaded.
+- `sherox.sid --enroll` with a missing file enrolled the files before it, and a name that
+  starts with `#` was read as a comment. `--enroll-mic` with a name that cannot be used,
+  such as `a/b`, lost the recording: it is now an error before recording.
+- `sherox.sid` ended with a traceback for a recording of less than ~25 ms; the speaker is
+  now `unknown`, and such a reference recording is an error that names the file.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15

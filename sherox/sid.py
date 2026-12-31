@@ -181,6 +181,16 @@ def _load_speaker_file(path: str) -> Dict[str, List[str]]:
     return dict(speakers)
 
 
+def _clean_name(name: str) -> str:
+    """Return *name* as the speaker file keeps it; raise if it cannot."""
+    name = " ".join(name.split())
+    if not name:
+        _error("The speaker name must not be empty.")
+    if name.startswith("#"):
+        _error(f"The speaker name must not start with '#', which marks a comment: {name}")
+    return name
+
+
 def enroll_speaker(name: str, wav_paths: List[str], speaker_file: str) -> None:
     """Append *name* / *wav* entries to *speaker_file*, creating it if needed.
 
@@ -199,9 +209,10 @@ def enroll_speaker(name: str, wav_paths: List[str], speaker_file: str) -> None:
         alice\t/abs/path/alice1.wav
         alice\t/abs/path/alice2.wav
     """
-    name = " ".join(name.split())
-    if not name:
-        _error("The speaker name must not be empty.")
+    name = _clean_name(name)
+    for wav in wav_paths:       # before the first entry is written
+        if not Path(wav).is_file():
+            _error(f"WAV file not found: {wav}")
     speaker_path = Path(speaker_file)
 
     # Read existing entries to detect duplicates.
@@ -221,8 +232,6 @@ def enroll_speaker(name: str, wav_paths: List[str], speaker_file: str) -> None:
     with open(speaker_path, "a") as f:
         for wav in wav_paths:
             abs_wav = str(Path(wav).resolve())
-            if not Path(abs_wav).is_file():
-                _error(f"WAV file not found: {wav}")
             key = (name, abs_wav)
             if key in existing:
                 _info(f"Skipping duplicate: {name} {abs_wav}")
@@ -259,6 +268,9 @@ def enroll_speaker_mic(
     """
     sf = _require_soundfile()
 
+    name = _clean_name(name)        # before recording, which an error would lose
+    if Path(name).name != name:
+        _error(f"The speaker name is a part of file names and must not contain a slash: {name}")
     speaker_path = Path(speaker_file)
     wav_dir = speaker_path.parent
     wav_dir.mkdir(parents=True, exist_ok=True)      # before recording, which it would lose
@@ -357,6 +369,14 @@ def _build_extractor(cfg: SidConfig):
     return sherpa_onnx.SpeakerEmbeddingExtractor(config)
 
 
+def _embed(extractor, samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Return the speaker embedding, which is empty for less than ~25 ms of audio."""
+    stream = extractor.create_stream()
+    stream.accept_waveform(sample_rate=sample_rate, waveform=samples)
+    stream.input_finished()
+    return np.array(extractor.compute(stream))
+
+
 def _build_manager(
     extractor, speakers: Dict[str, List[str]], channel: int | str = SidConfig.channel
 ):
@@ -367,10 +387,9 @@ def _build_manager(
         acc = None
         for wav in wavs:
             samples, sr = _load_reference(wav, channel)
-            stream = extractor.create_stream()
-            stream.accept_waveform(sample_rate=sr, waveform=samples)
-            stream.input_finished()
-            emb = np.array(extractor.compute(stream))
+            emb = _embed(extractor, samples, sr)
+            if not len(emb):
+                _error(f"Recording of '{name}' is too short: {wav}")
             acc = emb if acc is None else acc + emb
         if not manager.add(name, acc / len(wavs)):
             _error(f"Failed to register speaker: {name}")
@@ -378,10 +397,8 @@ def _build_manager(
 
 
 def _identify(extractor, manager, samples: np.ndarray, sample_rate: int, threshold: float) -> str:
-    stream = extractor.create_stream()
-    stream.accept_waveform(sample_rate=sample_rate, waveform=samples)
-    stream.input_finished()
-    name = manager.search(np.array(extractor.compute(stream)), threshold=threshold)
+    embedding = _embed(extractor, samples, sample_rate)
+    name = manager.search(embedding, threshold=threshold) if len(embedding) else ""
     return name if name else "unknown"
 
 
