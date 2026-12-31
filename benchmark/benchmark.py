@@ -158,7 +158,7 @@ def manifest_from_librispeech(data_dir: str) -> List[Tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 def load_manifest(path: str) -> List[Tuple[str, str]]:
-    """Parse a TSV or CSV manifest into (audio_path, reference_text) pairs."""
+    """Parse a manifest with tabs, commas or pipes into (audio_path, reference_text) pairs."""
     manifest_path = Path(path)
     if not manifest_path.is_file():
         print(f"Error: manifest file not found: {path}", file=sys.stderr)
@@ -168,9 +168,11 @@ def load_manifest(path: str) -> List[Tuple[str, str]]:
     manifest_dir = manifest_path.parent
 
     with open(manifest_path, newline="", encoding="utf-8") as f:
-        sample = f.read(4096)
+        sample = next((line for line in f if line.strip() and not line.startswith("#")), "")
         f.seek(0)
-        delimiter = "\t" if "\t" in sample else ","
+        # A tab, or whatever comes first after the path: the text may have commas, too
+        found = [d for d in ",|" if d in sample]
+        delimiter = "\t" if "\t" in sample else min(found, key=sample.index, default=",")
         reader = csv.reader(f, delimiter=delimiter)
         for row in reader:
             if not row or row[0].startswith("#"):

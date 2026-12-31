@@ -80,6 +80,13 @@ def test_load_manifest_csv(tmp_path):
     assert records == [("/abs/path/audio.wav", "hello world")]
 
 
+def test_load_manifest_pipe(tmp_path):
+    manifest = tmp_path / "manifest.txt"
+    manifest.write_text("# path, text\n/path/a.wav|hello, world\n/path/b.wav|bye\n")
+    assert bm.load_manifest(str(manifest)) == [
+        ("/path/a.wav", "hello, world"), ("/path/b.wav", "bye")]
+
+
 def test_load_manifest_relative_path_resolved(tmp_path):
     tsv = tmp_path / "manifest.tsv"
     tsv.write_text("audio.wav\thello\n")

@@ -74,10 +74,10 @@ LibriSpeech/
     103/
       1240/
         103-1240-0000.flac
-        103-1240-0000.normalized.txt
+        103-1240.trans.txt
 ```
 
-Pass the split root via `--data-dir`. The script auto-discovers `.flac` files and their matching `.normalized.txt` transcriptions.
+Pass the split root via `--data-dir`. The script auto-discovers `.flac` files and the `.trans.txt` transcriptions next to them.
 
 **Custom manifest** — instead of `--data-dir`, pass a TSV or CSV with two columns (no header):
 

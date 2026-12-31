@@ -224,6 +224,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model had results for one dataset and for both. The newest result now counts.
 - `benchmark/run_ja_benchmark.sh --precision` skipped a model that had results in another
   precision.
+- `benchmark/benchmark.py --manifest` accepts pipes as separators, as its README says.
+  The README named the wrong transcript files for LibriSpeech, and `benchmark_ja.py`
+  printed the Adlib score, which uses the CER, as if it used the KER.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
