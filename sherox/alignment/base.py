@@ -111,12 +111,14 @@ class UnitTier:
     ``notation`` names the symbols (``"grapheme"``, ``"kana"``, ``"arpabet"``).
     ``timing`` tells what the times mean: ``"emission"`` is where a CTC model
     emits the symbol (a spike, not the extent of a sound), ``"segment"`` is an
-    estimate of where the sound starts and ends.
+    estimate of where the sound starts and ends.  ``lexicon`` names the dictionary
+    that readings or pronunciations come from, if one was used.
     """
 
     type: str
     notation: str
     timing: str
+    lexicon: Optional[str] = None
     words: list[WordUnits] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -126,6 +128,7 @@ class UnitTier:
             "type": self.type,
             "notation": self.notation,
             "timing": self.timing,
+            "lexicon": self.lexicon,
             "num_units": len(units),
             "num_unaligned": sum(u.status != STATUS_ALIGNED for u in units),
             "words": [w.to_dict() for w in self.words],

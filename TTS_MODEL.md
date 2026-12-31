@@ -290,5 +290,6 @@ These aliases are normalized internally before lookup:
 - `vi` -> `vie`
 
 Notes:
-- Chinese (`zho`): input must be plain Simplified Chinese text; numbers and mixed scripts may not normalize well.
-- `eng-kitten` is a quantized model intended for fast, low-resource synthesis; quality is lower than the medium-quality Piper voices.
+- Chinese (`zho`): input must be plain Simplified Chinese text; digits and Latin letters are left out without a warning, so write numbers in Chinese characters, with 零 and not 〇 for zero. A text without any Chinese character is an error.
+- The Supertonic voices refuse a text if they know no letter of one of its sentences, for example a sentence in Hebrew or Georgian.
+- `eng-kitten` is a small download (~25 MB, quantized) with 8 speakers. It is slower and needs more memory than `eng`: see [Comparison of the English voices](#comparison-of-the-english-voices).

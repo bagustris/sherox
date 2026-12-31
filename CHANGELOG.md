@@ -26,23 +26,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the acoustic model hears without it (#21). Adds a `diagnostics` object to the
   JSON with suspected omissions, substitutions and speech missing from the
   transcript, unsupported characters, and hints on uncertain boundaries; `fail`
-  exits 1 and writes nothing unless the verdict is `ok`. `ctc` backend only.
+  exits 1 and writes nothing unless the verdict is `ok`. A Japanese word that is
+  said with another reading from the dictionary (昨日 as きのう or さくじつ) is not an
+  error, only the hint `other_reading`. `ctc` backend only.
 - `sherox.align --units {token,mora,phone}`: adds times for units inside each word
   as a `units` object (#22): letters or kana, Japanese morae, or English phones.
-  Phones need the new `--backend pocketsphinx` (extra `sherox[align-phone]`),
-  which also gives closer English word boundaries. Without these options the
-  output is unchanged.
+  `lexicon` names the dictionary that readings and pronunciations come from, with
+  its version for Japanese. Phones need the new `--backend pocketsphinx` (extra
+  `sherox[align-phone]`), which also gives closer English word boundaries. Without
+  these options the output is unchanged.
 - `benchmark/benchmark_align.py`: word and phone boundary error and mismatch
-  detection on hand-labelled TIMIT data. Results are in `ALIGN_MODEL.md`.
+  detection on hand-labelled TIMIT data, and word and mora boundary error and mismatch
+  detection for Japanese on WildPhonemes, whose word edges people have corrected
+  (#21, #22). Results are in `ALIGN_MODEL.md`.
 - `sherox.align --language id`: Indonesian forced alignment with a wav2vec2 CTC
   model (auto-downloaded, ~317 MB). It needs no extra beyond `sherox[align]`.
   `benchmark/benchmark_align.py` can now measure other languages on Common Voice
   recordings with VoxCommunis word boundaries (`--common-voice`, `--language`).
 - `sherox.align --language ja`: Japanese forced alignment with a hiragana
   wav2vec2 CTC model (auto-downloaded, ~317 MB). Unspaced text is segmented
-  into words, and kanji, katakana, numbers, dates and common counters (4時 よじ,
-  1本 いっぽん) are converted to their reading; `--pretokenized` keeps existing
-  spaces. Install with the new optional extra `sherox[align-ja]`.
+  into words, and kanji, katakana, numbers, dates, common counters (4時 よじ,
+  1本 いっぽん) and old kana (いすゞ, ヱビス) are converted to their reading;
+  `--pretokenized` keeps existing spaces. Install with the new optional extra
+  `sherox[align-ja]`.
 - `sherox.predict` and `sherox.bundle.OnnxBundle`: classification and regression
   from named feature vectors with a portable ONNX bundle exported by another
   tool, such as Nkululeko (#20). The bundle's manifest, checksums, graph inputs
@@ -119,6 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the voice that it used in the `X-Sherox-Voice` header (#30).
 - `sherox.tts --model-dir` downloads only the shared English files, if they are neither in
   that directory nor in `models/`, and names the files that the directory lacks (#30).
+- The extras with `onnxruntime` need version 1.19 or newer: older ones cannot be used with
+  the NumPy version that sherox needs.
 - `sherox[server]` needs Pydantic 2.4 or newer; `sherox.tts_server` cannot use older versions.
 - `sherox[tts-ja]` installs `piper-plus` 1.x; `sherox.tts` cannot use 2.x.
 - Minimum `sherpa-onnx` is now 2.0.4 (needed to load the official Haas-ja
@@ -171,10 +179,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and number rules of the sherpa-onnx project, downloaded on first use; words that the
   dictionary lacks, such as rare names, are left out. A text without any known word is
   an error (status 422 in `sherox.tts_server`).
-- `sherox.tts` and `sherox.tts_server` never report success for incomplete speech: blank
-  text, and a sentence for which the voice makes no sound, are an error (status 422), and
-  so is audio with an invalid sample rate or invalid samples (status 500). No file is
-  written then. Such sentences used to become silence (#31).
+- `sherox.tts` and `sherox.tts_server` report an error (status 422) instead of success for
+  blank text, for a text of which the voice knows no word, and, with the Supertonic voices
+  and `jpn`, for every single sentence that makes no sound. This includes a sentence in a
+  script that these voices do not know, and a text without any Chinese character for `zho`:
+  both became a noise. Audio with an invalid sample rate or invalid samples is
+  status 500. No file is written then, and an existing one is kept (#31).
+- `sherox.tts --lang eng-kitten` left out words next to signs such as `®`, `[ ]`, `« »`, a
+  backtick, a no-break space or a no-break hyphen, without a warning. Both English voices
+  now also read the unit in `80€`, `80£` and `25°C`, and the minus sign in `−5` (#31).
 - `sherox.tts --lang eng-kitten` ignored `--model-dir` (#30).
 - `sherox.tts` with Supertonic voices no longer pauses inside numbers and web addresses
   (`3.14`, `example.com`), and `sherox.tts_server` loads the `eng-kitten` model only once.

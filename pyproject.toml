@@ -44,7 +44,7 @@ dev = [
     "pydantic>=2.4",
     "python-multipart>=0.0.12",
     # real (not mocked) ONNX export and inference in tests/test_predict.py
-    "onnxruntime>=1.17",
+    "onnxruntime>=1.19",
     "scikit-learn>=1.5",
     "skl2onnx>=1.17",
     # real feature extraction in tests/test_predict_audio.py
@@ -62,10 +62,10 @@ tts-ja = [
     "piper-plus<2",
 ]
 align = [
-    "onnxruntime>=1.17",
+    "onnxruntime>=1.19",
 ]
 align-ja = [
-    "onnxruntime>=1.17",
+    "onnxruntime>=1.19",
     "fugashi>=1.3",
     "unidic-lite>=1.0.8",
 ]
@@ -75,11 +75,11 @@ align-phone = [
     "pocketsphinx>=5.0.4,<5.1; python_version == '3.12'",
 ]
 predict = [
-    "onnxruntime>=1.17",
+    "onnxruntime>=1.19",
 ]
 # openSMILE is free for research and other non-commercial use only.
 predict-audio = [
-    "onnxruntime>=1.17",
+    "onnxruntime>=1.19",
     "opensmile>=2.4.2",
 ]
 denoise = [

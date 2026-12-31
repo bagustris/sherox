@@ -142,9 +142,9 @@ Notes:
     as rare names, and warn about them. --lexicon adds words. eng-supertonic needs no
     dictionary and copes with more words, but may mispronounce them.
 
-    Chinese (zho): input must be plain Simplified Chinese text; numbers and mixed
-    scripts may not normalise well. Use 8 kHz output; quality is acceptable for
-    voice assistants and dev/test use.
+    Chinese (zho): input must be plain Simplified Chinese text; digits and Latin
+    letters are left out without a warning, so write numbers in Chinese characters,
+    with 零 and not 〇 for zero. Use 8 kHz output; quality is acceptable for voice assistants and dev/test use.
 
     Supertonic-3: shared model for 25+ languages (44.1 kHz, 10 speakers).  First use
     downloads ~120 MB.  Select speaker with --speaker-id 0-9, language via --lang.
@@ -157,6 +157,7 @@ import io
 import numbers
 import re
 import sys
+import unicodedata
 import wave
 from contextlib import nullcontext
 from pathlib import Path
@@ -262,9 +263,8 @@ _TTS_MODELS: dict[str, dict] = {
     "zho": {
         # Chinese Mandarin — VITS with AiShell3 corpus (174 speakers, 8 kHz).
         #
-        # Input must be plain Simplified Chinese text. Numbers and mixed-script
-        # text may not normalise correctly; the model does not include a
-        # text-normalisation frontend.
+        # Input must be plain Simplified Chinese text. Digits and Latin letters
+        # are left out: sherox does not use the number rules (*.fst) of the archive.
         #
         # Unlike the Piper-VITS models, this model uses a lexicon file instead
         # of espeak-ng data for G2P conversion.
@@ -911,6 +911,12 @@ def _english_frontend(
     return str(lexicon), str(rules)
 
 
+# What the Japanese voice reads: digits, Latin and Greek letters, kana and kanji. It makes a
+# noise of other scripts, or fails.
+_JAPANESE_LETTERS = frozenset(re.findall(
+    "[0-9A-Za-zÀ-ɏͰ-Ͽぁ-ゖァ-ヺ々〆〇㐀-䶿一-鿿豈-﫿０-９Ａ-Ｚａ-ｚｦ-ﾝ]", "".join(map(chr, range(0x10000)))))
+
+
 def _build_piper_plus(cfg: TtsConfig, meta: dict, project_dir: Path):
     if cfg.model_dir:
         _error(
@@ -937,7 +943,22 @@ def _build_piper_plus(cfg: TtsConfig, meta: dict, project_dir: Path):
         backend="piper_plus",
         model=piper_plus_mod.PiperVoice.load(model_path, config_path),
         language_id=meta["language_id"],
+        letters=_JAPANESE_LETTERS,
     )
+
+
+def _known_letters(model_dir: Path, meta: dict) -> frozenset[str]:
+    """Return the letters and digits of which a voice without English dictionary knows a sound."""
+    if "lexicon" in meta:           # lines with a Chinese character and its phones
+        lines = (model_dir / meta["lexicon"]).read_text(encoding="utf-8").splitlines()
+        return frozenset("".join(line.split(" ", 1)[0] for line in lines))
+    # A table of the characters up to U+FFFF: a number, or -1 for an unknown one.
+    # sherpa-onnx ignores the characters above, and decomposes the others.
+    table = np.fromfile(model_dir / meta["files"]["unicode_indexer"], dtype="<i4")
+    known = set(map(chr, np.flatnonzero(table >= 0)))
+    return frozenset(
+        c for c in map(chr, range(len(table)))
+        if any(part.isalnum() and part in known for part in unicodedata.normalize("NFKD", c)))
 
 
 def build_tts(cfg: TtsConfig, project_dir: Path):
@@ -971,8 +992,10 @@ def build_tts(cfg: TtsConfig, project_dir: Path):
                 split_apostrophes=meta["backend"] == "sherpa_onnx",
             )
         dictionary = merged_lexicon(lexicon, cfg.lexicon)
-    elif "lexicon" in meta:
-        dictionary = nullcontext(str(model_dir / meta["lexicon"]))
+    else:
+        tts.letters = _known_letters(model_dir, meta)
+        if "lexicon" in meta:
+            dictionary = nullcontext(str(model_dir / meta["lexicon"]))
 
     import sherpa_onnx  # noqa: PLC0415
 
@@ -1018,6 +1041,20 @@ def check_text(text: str) -> None:
     """
     if not _has_words(text):
         raise AudioError("There is nothing to speak: the text has no letters or digits.")
+
+
+_NO_LETTER = " The voice knows no letter of it."
+
+
+def _check_letters(tts, text: str, hint: str) -> None:
+    """Raise AudioError if *tts* is known to have no letter or digit of *text*.
+
+    What it makes of such a text can be as loud as speech.
+    """
+    letters = getattr(tts, "__dict__", {}).get("letters")
+    # sherpa-onnx also looks for the words of a dictionary in lower case.
+    if letters and letters.isdisjoint(unicodedata.normalize("NFC", text + text.lower())):
+        raise _no_audio(text, hint)
 
 
 def missing_words(tts, text: str) -> list[str]:
@@ -1105,13 +1142,19 @@ def _no_audio(text: str, hint: str = "") -> AudioError:
     return AudioError(f"No audio was made for '{excerpt}'.{hint}")
 
 
+# -60 dBFS. Not higher: short words of some zho speakers only have a peak of about 0.01.
+_INAUDIBLE = 0.001
+
+
 def _check_audio(samples: np.ndarray, sample_rate: int, text: str, hint: str = "") -> None:
     """Refuse what a voice returned for *text* if it is not audio.
 
     Nothing or silence is an AudioError: the voice can speak nothing of the text.
     Anything else is not the fault of the text, and a plain SherpaError.
     """
-    if not np.any(samples):
+    if samples.ndim != 1:
+        raise SherpaError(f"The voice returned samples of the shape {samples.shape}")
+    if not samples.size or np.abs(samples).max() < _INAUDIBLE:      # NaN is not below it
         raise _no_audio(text, hint)
     if not isinstance(sample_rate, numbers.Integral) or sample_rate <= 0:
         raise SherpaError(f"The voice returned an invalid sample rate: {sample_rate}")
@@ -1149,10 +1192,13 @@ def synthesise_to_file(tts, text: str, cfg: TtsConfig) -> Optional[tuple[np.ndar
         lexicon = getattr(tts, "__dict__", {}).get("lexicon")
         if lexicon and not lexicon.knows_any(text):     # its punctuation still makes a noise
             raise _no_audio(text, hint)
+        _check_letters(tts, text, hint)
         samples, sample_rate = synthesise(tts, text, cfg)
         _check_audio(samples, sample_rate, text, hint)
 
     elif backend == "piper_plus":
+        for sentence in _split_sentences(text):
+            _check_letters(tts, sentence, _NO_LETTER)
         length_scale = 1.0 / cfg.speed
         buffer = io.BytesIO()
         with _SpeechWave(buffer) as wav_file:
@@ -1174,9 +1220,15 @@ def synthesise_to_file(tts, text: str, cfg: TtsConfig) -> Optional[tuple[np.ndar
         import sherpa_onnx  # noqa: PLC0415
 
         lang_code = getattr(tts, "lang_code", "en")
+        letters = getattr(tts, "__dict__", {}).get("letters")
+        if letters:     # Hindi digits, for example, are not among them
+            text = re.sub(r"\d", lambda m: m[0] if m[0] in letters else str(int(m[0])), text)
         sample_rate = None
         parts: list[np.ndarray] = []
-        for sentence in _split_sentences(text):
+        sentences = _split_sentences(text)
+        for sentence in sentences:
+            _check_letters(tts, sentence, _NO_LETTER)
+        for sentence in sentences:
             gen_config = sherpa_onnx.GenerationConfig()
             gen_config.sid = cfg.speaker_id
             gen_config.num_steps = 8

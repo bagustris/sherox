@@ -18,12 +18,13 @@ sherox.predict --model-dir ./bundle --audio a.wav b.wav
 sherox.predict --model-dir ./bundle --segments segments.csv
 ```
 
-To export a bundle from a trained Nkululeko experiment (needs a Nkululeko
-version with ONNX bundles,
-[felixbur/nkululeko#507](https://github.com/felixbur/nkululeko/issues/507)):
+To export a bundle from a trained Nkululeko experiment, install Nkululeko from the
+pull request that adds ONNX bundles,
+[felixbur/nkululeko#508](https://github.com/felixbur/nkululeko/pull/508). It was not
+merged on 2026-12-30, and no release on PyPI has `--format onnx` yet:
 
 ```bash
-pip install 'nkululeko[onnx]'
+pip install 'nkululeko[onnx] @ git+https://github.com/felixbur/nkululeko@refs/pull/508/head'
 python -m nkululeko.bundle --config exp.ini --format onnx --output ./bundle
 ```
 
@@ -250,6 +251,9 @@ bundle/
 | `target` | Name of the target, optional. A manifest with several names in `targets` is refused: export one model per target. |
 | `artifacts`, `checksums` | Relative paths inside the bundle, and the SHA-256 of each. Both are required for the graph and the feature schema and are checked before use. |
 | `classes` | Classification only: class ids (all integers or all strings) and labels, **in probability column order**. |
+| `format` | Must be `onnx`. |
+| `model_type` | Name of the original model, optional. Only repeated in the output. |
+| `onnx.opset` | Optional, for information: the opset version of each operator domain. It is not compared with the graph. The installed `onnxruntime` (1.19 or newer) decides at load time whether it can run the graph; if not, the error names this value. |
 | `onnx.input` | Name, `float32` or `float64`, and shape `[null, features]`. A batch size of `1` is also accepted. |
 | `onnx.outputs[]` | `role` is `label`, `probabilities`, `scores` or `value` (regression). `kind` is `tensor` or `zipmap` (a list of class-id-to-value maps; `probabilities` and `scores` only). `dtype` is the element or map value type. `shape` is optional and checked for a `tensor`: `[null, classes]` for `probabilities` and `scores`, `[null]` or `[null, 1]` for `label` and `value`. |
 | `target_divide_by` | Regression only, optional: the target was divided by this number for training. `sherox` multiplies the output by it, so predictions are on the original scale, and repeats the number in the JSON. `nkululeko.infer` and Nkululeko experiments report the divided value instead, so divide by it before comparing. Must be finite and not zero. |
@@ -302,9 +306,14 @@ Other models may work if they can be exported to this format, but are untested.
 With `knn` and `knn_reg`, single predictions can differ from native ones when
 several training samples are exactly equally far away, e.g. duplicates.
 
-These figures are from one run with real speech. In addition, a
+These figures are from one run with real speech. A second run on 2026-12-30 with commit
+3a7774a8, the head of the pull request on that day, used the same corpus and all 12 model
+types: all labels were equal, and the largest difference was 1.4e-5 in a probability
+(`bayes`) and 4.8e-5 in a predicted value (`xgr`; another target, the level in dB). It has
+to be repeated when the pull request is merged. In addition, a
 [CI job](.github/workflows/interop.yml) runs for every change to `sherox.predict`:
-the pinned Nkululeko commit named there trains all of these model types on synthetic
+the pinned Nkululeko commit named there (the head of the pull request above, until it
+is merged) trains all of these model types on synthetic
 data and exports them, together with variants (two classes, class weights, a tuned
 model) and two whole experiments from audio files. `sherox.predict` must then give
 the predictions of Nkululeko within the tolerance in the manifest. To run it on your

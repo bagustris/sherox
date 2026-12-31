@@ -1,4 +1,4 @@
-"""Evaluate ``sherox.align`` against the word boundaries of TIMIT or VoxCommunis.
+"""Evaluate ``sherox.align`` against the word boundaries of TIMIT, WildPhonemes or VoxCommunis.
 
     # Free 160-utterance sample (16 speakers):
     curl -LO https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/corpora/timit.zip
@@ -13,6 +13,17 @@
 ``--quality-check`` notices.  Its speakers are split in two: thresholds may only
 be tuned on ``--split dev``.  Any directory with ``<speaker>/<utterance>.wav``
 (16 kHz), ``.wrd`` and ``.phn`` files works.
+
+Japanese and 13 other languages: ``--wildphonemes`` reads WildPhonemes, whose word
+edges people have checked and corrected.  Its phones inside a word come from an
+aligner and are not used:
+
+    python benchmark/benchmark_align.py boundaries --wildphonemes WildPhonemes_v1.0.0 --language ja
+    python benchmark/benchmark_align.py morae --wildphonemes WildPhonemes_v1.0.0 --language ja
+    python benchmark/benchmark_align.py mismatch --wildphonemes WildPhonemes_v1.0.0 --language ja
+
+``morae`` aligns the sentence as sherox splits it, and compares the morae that begin
+or end at one of those word edges.
 
 Other languages: ``--common-voice`` reads Common Voice recordings with the word
 boundaries of VoxCommunis, which were set by the Montreal Forced Aligner and not
@@ -37,7 +48,7 @@ import numpy as np
 
 from sherox import AlignmentError
 from sherox.align import load_audio
-from sherox.alignment import get_backend
+from sherox.alignment import get_backend, japanese
 from sherox.alignment.quality import VERDICT_MISMATCH, align_tokens
 
 _SR = 16000
@@ -50,6 +61,7 @@ _CMU = {
 }
 _CLOSURES = {"bcl": "b", "dcl": "d", "gcl": "g", "pcl": "p", "tcl": "t", "kcl": "k"}
 _NOT_PHONES = {"h#", "pau", "epi", "q"}
+_PARTICLES = {"は": "わ", "へ": "え"}
 
 
 @dataclass
@@ -59,6 +71,11 @@ class Utterance:
     phones: list[tuple[set[str], float, float]]
     speaker: str
     split: str          # "dev" or "test"; decisions may only be based on "dev"
+    sentence: Optional[list[str]] = None        # its words, if `words` are divided otherwise
+
+    @property
+    def transcript(self) -> list[str]:
+        return self.sentence or [word for word, _, _ in self.words]
 
 
 def _read_labels(path: Path) -> list[tuple[str, float, float]]:
@@ -141,6 +158,67 @@ def load_common_voice(root: Path, min_clip: int = 0, per_speaker: int = 5) -> li
     return corpus
 
 
+def load_wildphonemes(root: Path, language: str, min_clip: int = 0) -> list[Utterance]:
+    """The clips of one language in WildPhonemes.
+
+    Its Japanese words are phonetic and short (キョーシツ, ニ), so the sentence is kept, too.
+    """
+    corpus = []
+    with open(root / "metadata.csv", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            if (row["lang"] != language or row["included"] != "1"
+                    or int(row["clip_id"].split("_")[-1]) < min_clip):
+                continue
+            text = (root / row["transcript_path"]).read_text(encoding="utf-8")
+            corpus.append(Utterance(
+                root / row["audio_path"], read_textgrid_words(root / row["textgrid_path"]), [],
+                row["speaker"], common_voice_split(row["speaker"]),
+                japanese.segment(text) if japanese.is_japanese(language) else text.split()))
+    if not corpus:
+        raise SystemExit(f"No clips for the language '{language}' in {root}")
+    return corpus
+
+
+def _sounds(kana: list[str]) -> list[set[str]]:
+    """The ways to write each kana: おう/おお/おー, づ/ず, and は/わ and へ/え for the particles."""
+    return [{*ways, *(_PARTICLES.get(way, way) for way in ways)}
+            for ways in zip(*japanese.sound_variants(kana))]
+
+
+def match_morae(words: list[tuple[str, float, float]], tier: list) -> list[tuple]:
+    """Compare morae with the word edges that they begin or end at.
+
+    ``tier`` has the units of each word of sherox, whose words are longer than those of
+    the reference.  Returns ``(side, error in seconds, inside)`` rows: ``side`` is
+    ``"start"`` or ``"end"``, and ``inside`` tells that the edge is inside a sherox word.
+    """
+    reference, edges = [], {}       # edges: side and position in the reference -> time
+    for word, start, end in words:
+        kana = [c for c in word if japanese.is_kana(c)]
+        if kana:
+            edges["start", len(reference)] = start
+            reference += _sounds(kana)
+            edges["end", len(reference) - 1] = end
+
+    ours, positions = [], []        # positions: mora, and whether it starts or ends there
+    for units in tier:
+        ours += _sounds([c for u in units for c in u.unit])
+        for k, u in enumerate(units):
+            last = len(u.unit) - 1
+            positions += [(u, {"start": n == 0, "end": n == last},
+                           {"start": k > 0, "end": k < len(units) - 1}) for n in range(last + 1)]
+
+    out = []
+    for i, j, match in align_tokens(reference, [False] * len(reference), ours):
+        if not match or positions[j][0].start is None:
+            continue
+        mora, at_edge, inside = positions[j]
+        for side, time in (("start", mora.start), ("end", mora.end)):
+            if at_edge[side] and (side, i) in edges:
+                out.append((side, time - edges[side, i], inside[side]))
+    return out
+
+
 # ── Workers ──────────────────────────────────────────────────────────────────
 
 _backend = None
@@ -156,11 +234,12 @@ def _init_worker(name: str, model_dir: Optional[str], language: str) -> None:
 def _boundary_errors(utt: Utterance) -> dict:
     """Signed errors in seconds, one ``(start, end)`` row per aligned word and phone."""
     with_phones = "phone" in _backend.unit_types
-    out = {"num_words": len(utt.words), "num_phones": len(utt.phones), "words": [], "phones": []}
+    out = {"num_words": len(utt.words), "num_phones": len(utt.phones), "words": [], "phones": [],
+           "tokens_inside": []}
     try:
         got = _backend.align_detailed(
             load_audio(str(utt.wav)), _SR, [w for w, _, _ in utt.words], _language,
-            units="phone" if with_phones else None)
+            units="phone" if with_phones else "token")
     except AlignmentError:
         return {**out, "failed": True}
     out["words"] = [(a.start - s, a.end - e) for a, (_, s, e) in zip(got.words, utt.words)
@@ -171,7 +250,19 @@ def _boundary_errors(utt: Utterance) -> dict:
                              [{p.unit} for p in phones])
         out["phones"] = [(phones[j].start - utt.phones[i][1], phones[j].end - utt.phones[i][2])
                          for i, j, match in pairs if match]
+    else:
+        # A letter is not a phone and has no edges to compare, but it belongs in its word.
+        out["tokens_inside"] = [
+            start <= (u.start + u.end) / 2 <= end
+            for (_, start, end), w in zip(utt.words, got.units.words)
+            for u in w.units if u.start is not None]
     return out
+
+
+def _mora_errors(utt: Utterance) -> list[tuple]:
+    got = _backend.align_detailed(
+        load_audio(str(utt.wav)), _SR, utt.transcript, _language, units="mora")
+    return match_morae(utt.words, [w.units for w in got.units.words])
 
 
 def make_mismatches(utt: Utterance, vocabulary: list[str]) -> dict[str, list[str]]:
@@ -180,7 +271,7 @@ def make_mismatches(utt: Utterance, vocabulary: list[str]) -> dict[str, list[str
     Nothing is removed from a single word: an empty transcript cannot be aligned.
     """
     rng = random.Random(f"{utt.speaker}/{utt.wav.stem}")
-    words = [w for w, _, _ in utt.words]
+    words = utt.transcript
     k = rng.randrange(len(words))
     other = rng.choice([w for w in vocabulary if w not in words])
     transcripts = {
@@ -213,13 +304,28 @@ def _judge(job: tuple[Utterance, list[str]]) -> list[dict]:
 
 # ── Reports ──────────────────────────────────────────────────────────────────
 
+def describe(errors: list[float]) -> str:
+    ms = np.array(errors) * 1000
+    e = np.abs(ms)
+    within = ", ".join(f"{(e <= t).mean():.1%} within {t} ms" for t in _TOLERANCES_MS)
+    return (f"mean {e.mean():.0f} ms, median {np.median(e):.0f} ms, {within}; "
+            f"median with sign {np.median(ms):+.0f} ms")
+
+
 def print_boundaries(title: str, errors: list, total: int) -> None:
-    ms = np.abs(np.array(errors)) * 1000
-    print(f"{title}: {len(ms)} of {total} compared ({len(ms) / total:.1%})")
+    print(f"{title}: {len(errors)} of {total} compared ({len(errors) / total:.1%})")
     for side, column in (("start", 0), ("end", 1)):
-        e = ms[:, column]
-        within = ", ".join(f"{(e <= t).mean():.1%} within {t} ms" for t in _TOLERANCES_MS)
-        print(f"  {side:5}  mean {e.mean():.0f} ms, median {np.median(e):.0f} ms, {within}")
+        print(f"  {side:5}  {describe([row[column] for row in errors])}")
+
+
+def print_morae(rows: list[tuple], total: int) -> None:
+    for title, part in (("at all word edges", rows),
+                        ("at those inside a word of sherox", [r for r in rows if r[2]])):
+        print(f"morae {title}:")
+        for side in ("start", "end"):
+            errors = [error for which, error, _ in part if which == side]
+            if errors:
+                print(f"  {side:5}  {len(errors)} of {total} words, {describe(errors)}")
 
 
 def detection_metrics(truth: np.ndarray, flagged: np.ndarray) -> dict[str, float]:
@@ -262,33 +368,42 @@ def print_detection(rows: list[dict], split: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("task", choices=["boundaries", "mismatch"])
+    parser.add_argument("task", choices=["boundaries", "morae", "mismatch"])
     data = parser.add_mutually_exclusive_group(required=True)
     data.add_argument("--timit", type=Path, metavar="DIR")
     data.add_argument("--common-voice", type=Path, metavar="DIR",
                       help="directory with test.tsv, clips/ and textgrids/")
+    data.add_argument("--wildphonemes", type=Path, metavar="DIR",
+                      help="directory with metadata.csv, raw/ and labels/")
     parser.add_argument("--min-clip", type=int, default=0, metavar="N",
-                        help="Common Voice: skip clips with a lower number, e.g. those "
-                             "from before the model was trained")
+                        help="Common Voice and WildPhonemes: skip clips with a lower number, "
+                             "e.g. those from before the model was trained")
     parser.add_argument("--language", default="en")
     parser.add_argument("--backend", default="ctc")
     parser.add_argument("--model-dir", default=None, metavar="DIR")
     parser.add_argument("--split", default=None, choices=["dev", "test"],
-                        help="speakers to report on (default: everyone for boundaries, "
-                             "test for mismatch)")
+                        help="speakers to report on (default: test for mismatch, "
+                             "otherwise everyone)")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
 
-    corpus = (load_corpus(args.timit) if args.timit
-              else load_common_voice(args.common_voice, args.min_clip))
+    if args.task == "morae" and not (args.wildphonemes and japanese.is_japanese(args.language)):
+        parser.error("morae needs --wildphonemes and --language ja")
+
+    if args.timit:
+        corpus = load_corpus(args.timit)
+    elif args.wildphonemes:
+        corpus = load_wildphonemes(args.wildphonemes, args.language, args.min_clip)
+    else:
+        corpus = load_common_voice(args.common_voice, args.min_clip)
+    if args.split and args.task != "mismatch":
+        corpus = [u for u in corpus if u.split == args.split]
     if args.model_dir is None:
         get_backend(args.backend, language=args.language)   # download once, not in every worker
     with ProcessPoolExecutor(
         args.jobs, initializer=_init_worker, initargs=(args.backend, args.model_dir, args.language)
     ) as pool:
         if args.task == "boundaries":
-            if args.split:
-                corpus = [u for u in corpus if u.split == args.split]
             results = list(pool.map(_boundary_errors, corpus, chunksize=4))
             print(f"{len(corpus)} utterances, {len({u.speaker for u in corpus})} speakers, "
                   f"{sum('failed' in r for r in results)} not aligned at all")
@@ -296,10 +411,16 @@ def main() -> None:
                 errors = [row for r in results for row in r[tier]]
                 if errors:
                     print_boundaries(tier, errors, sum(r[f"num_{tier}"] for r in results))
+            tokens = [inside for r in results for inside in r["tokens_inside"]]
+            if tokens:
+                print(f"tokens: {np.mean(tokens):.1%} of {len(tokens)} lie inside their word")
+        elif args.task == "morae":
+            rows = [row for part in pool.map(_mora_errors, corpus, chunksize=4) for row in part]
+            print_morae(rows, sum(len(u.words) for u in corpus))
         else:
             # Everyone reads sa1 and sa2: they would be in both splits.
             corpus = [u for u in corpus if not u.wav.stem.startswith("sa")]
-            vocabulary = sorted({w for u in corpus for w, _, _ in u.words})
+            vocabulary = sorted({w for u in corpus for w in u.transcript})
             jobs = [(u, vocabulary) for u in corpus]
             print_detection([row for rows in pool.map(_judge, jobs, chunksize=4) for row in rows],
                             args.split or "test")

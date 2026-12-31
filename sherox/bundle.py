@@ -330,11 +330,18 @@ def load_spec(model_dir: Union[str, Path]) -> BundleSpec:
     version = _check_version(manifest)
     task = _choice(manifest, "task", TASKS, "manifest.json")
     target = _get({"target": "", **manifest}, "target", str, "manifest.json")
-    if (manifest.get("targets") or [target]) != [target]:
-        raise ConfigError(
-            f"Unsupported bundle: it has several targets ({manifest['targets']}). "
-            "Export one model per target."
-        )
+    if manifest.get("targets"):
+        targets = _get(manifest, "targets", list, "manifest.json")
+        if len(targets) > 1:
+            raise ConfigError(
+                f"Unsupported bundle: it has several targets ({targets}). "
+                "Export one model per target."
+            )
+        if not isinstance(targets[0], str) or target not in ("", targets[0]):
+            raise ConfigError(
+                f"Invalid bundle: targets {targets} does not match target '{target}'"
+            )
+        target = targets[0]
 
     checksums = _get(manifest, "checksums", dict, "manifest.json")
     model_name, model_path = _artifact_path(root, manifest, "model")

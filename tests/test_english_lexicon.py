@@ -50,6 +50,7 @@ def lexicon(tmp_path):
     ("I've had, I've", [], []),
     ("I've", ["I've"], ["I've"]),
     ("日本語 😀", ["日本語"], ["日本語"]),
+    ("cafe\u0301 hello", ["café"], ["café"]),
 ])
 def test_missing(lexicon, text, piper, kitten):
     assert EnglishLexicon(lexicon, split_apostrophes=True).missing(text) == piper
@@ -63,9 +64,30 @@ def test_knows_any(lexicon):
     assert not words.knows_any("...")
 
 
-def test_normalize():
-    assert normalize("A man—my uncle: “it’s (fine)” 'now'").split() == [
-        "A", "man,", "my", "uncle:", "it's", "fine", "now"]
+@pytest.mark.parametrize("text, words", [
+    ("A man—my uncle: “it’s (fine)” 'now'", "A man, my uncle: it's fine now"),
+    ("Good\u00a0morning,\u202feveryone\u200b.", "Good morning, everyone ."),
+    ("Windows® and Linux™", "Windows and Linux"),
+    ("Press [enter], run `help`", "Press enter , run help"),
+    ("«hello» „hello‚ {hello} • hello§ hello→hello", "hello hello hello hello hello hello"),
+    ("well\u2011known well\u2010known co\u00adoperate", "well-known well-known cooperate"),
+    ("cafe\u0301", "café"),
+    ("It is \u22125 now", "It is -5 now"),             # the rules read -5 as "minus five"
+    ("80€ now, 5.20 € or 80£.", "80 euros now, 5.20 euros or 80 pounds."),
+    ("25°C, 90° and 25 °C", "25 degrees C, 90 degrees and 25 degrees C"),
+    ("80€-90€ 20°-25°C", "80 euros-90 euros 20 degrees-25 degrees C"),      # not " -90"
+    ("1€50 and the £sign or €", "1 euros 50 and the sign or"),
+])
+def test_normalize(text, words):
+    assert normalize(text).split() == words.split()
+
+
+@pytest.mark.parametrize("text", [
+    "€80, £5.20 and $5.20", "£.50 or €.99", "Buy 5 €20 notes", "50% of 3 + 4 = 7", "AT&T, R&D, and/or", "3/14/2026",
+    "me@example.com", "Wait… what?! snake_case; it's #5: ~3 * 2 < 10 > 1 \\ | x",
+])
+def test_normalize_keeps_what_the_voices_understand(text):
+    assert normalize(text) == text
 
 
 def test_custom_entries_come_last(tmp_path, lexicon):
@@ -87,6 +109,27 @@ def test_common_words_that_the_dictionary_lacks(lexicon, bom):
     assert "her || h ɜː" in lines
     assert lines.index("or || ɔː ɹ") < lines.index("or || ɔ")      # the last one counts
     assert EnglishLexicon(lexicon, split_apostrophes=False).missing("Or per her, seem") == []
+
+
+def test_custom_entries_with_decomposed_letters(tmp_path, lexicon):
+    """As macOS writes them. sherpa-onnx composes the text and its dictionary."""
+    custom = tmp_path / "custom.txt"
+    custom.write_text("Cafe\u0301 || ə\n", encoding="utf-8")
+    words = EnglishLexicon(lexicon, custom, split_apostrophes=False)
+    assert words.missing("café cafe\u0301 hello") == []
+
+
+def test_full_width_punctuation_still_makes_pauses():
+    assert normalize("Hello，world。Yes！").split() == ["Hello,", "world.", "Yes!"]
+
+
+@pytest.mark.parametrize("word", ["×", "5¢"])
+def test_custom_entry_that_no_text_can_reach(tmp_path, word):
+    tokens, custom = tmp_path / "tokens.txt", tmp_path / "custom.txt"
+    tokens.write_text("ə 1\n", encoding="utf-8")
+    custom.write_text(f"{word} || ə\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=f"line 1: '{word}' has a sign"):
+        check_custom_lexicon(custom, tokens)
 
 
 def test_unreadable_dictionary(tmp_path):

@@ -40,6 +40,18 @@ def _stage_english(folder: Path) -> Path:
     return folder
 
 
+def _stage_letters(folder: Path, lang: str, letters: str) -> None:
+    """Let the voice *lang* in *folder*, "zho" or a Supertonic one, know only *letters*."""
+    meta = tts_module._TTS_MODELS[lang]
+    if "lexicon" in meta:
+        lines = "".join(f"{letter} h ə1 #0\n" for letter in letters)
+        (folder / meta["lexicon"]).write_text(lines, encoding="utf-8")
+    else:
+        table = np.full(0x10000, -1, dtype="<i4")
+        table[[ord(letter) for letter in letters]] = range(len(letters))
+        table.tofile(folder / meta["files"]["unicode_indexer"])
+
+
 @pytest.fixture
 def sherpa():
     """A sherpa-onnx whose voices make 0.5 s of sound for every text, at 44.1 kHz."""
@@ -368,6 +380,7 @@ class TestBuildTts:
         with patch.object(tts_module, "_require_piper_plus", return_value=mock_piper):
             result = tts_module.build_tts(cfg, tmp_path)
         assert result.backend == "piper_plus"
+        assert "あ" in result.letters
         assert result.model is mock_engine
         assert result.language_id == 0
         mock_piper.ensure_voice_exists.assert_called_once()
@@ -543,6 +556,20 @@ class TestSynthesiseToFile:
             tts_module.synthesise_to_file(self._piper(*blocks), "はい。いいえ。", cfg)
         assert not out.exists()
 
+    @pytest.mark.parametrize("text", ["გამა。", "はい。გამა。いいえ。"])
+    def test_piper_plus_with_unknown_letters(self, tmp_path, text):
+        out = tmp_path / "out.wav"
+        tts = self._piper(b"\x00\x40")
+        tts.letters = tts_module._JAPANESE_LETTERS
+        with pytest.raises(AudioError, match="'გამა。'.*knows no letter"):
+            tts_module.synthesise_to_file(tts, text, TtsConfig(language="jpn", output=str(out)))
+        tts.model.synthesize.assert_not_called()
+        assert not out.exists()
+
+    @pytest.mark.parametrize("text", ["はい。", "ｶﾒﾗ", "２０２６。", "NHK", "α", "人々", "𠮷野家"])
+    def test_piper_plus_letters(self, text):
+        assert not tts_module._JAPANESE_LETTERS.isdisjoint(text)
+
     @pytest.mark.parametrize("lang, hint", [
         ("eng", "--lang eng-supertonic"), ("eng-kitten", "--lang eng-supertonic"),
         ("zho", "voice probably knows no word of this text.$"),
@@ -670,6 +697,22 @@ class TestMain:
         assert exit_info.value.code == 1
         assert capsys.readouterr().err.count("[error]") == 1
         build.assert_not_called()
+
+    @pytest.mark.parametrize("before", [None, b"old"])
+    def test_failure_leaves_the_output_file_as_it_was(self, tmp_path, sherpa, capsys, before):
+        out, model = tmp_path / "out.wav", MagicMock()
+        if before is not None:
+            out.write_bytes(before)
+        model.generate.side_effect = [_audio(), _audio([])]
+        tts = SimpleNamespace(backend="supertonic", model=model, lang_code="en")
+        with patch("sys.argv", ["sherox.tts", "--lang", "eng-supertonic", "--text", "One. Two.",
+                                "--output", str(out)]), \
+             patch.object(tts_module, "build_tts", return_value=tts), \
+             pytest.raises(SystemExit) as exit_info:
+            tts_module.main()
+        assert exit_info.value.code == 1
+        assert "'Two.'" in capsys.readouterr().err
+        assert (out.read_bytes() if out.exists() else None) == before
 
     def test_main_exits_on_empty_text(self, tmp_path):
         with patch("sys.argv", ["sherox.tts"]), \
@@ -1395,6 +1438,9 @@ class TestCheckAudio:
         ([_audio(), _audio([0.0] * 100)], AudioError),
         ([_audio(), _audio([])], AudioError),
         ([_audio([]), _audio()], AudioError),
+        ([_audio([1e-5] * 100)], AudioError),
+        ([_audio(), _audio([-1e-5] * 100)], AudioError),
+        ([_audio([0.0, 1e-40])], AudioError),
         ([_audio([0.5, float("nan")])], SherpaError),
         ([_audio(), _audio([float("inf")])], SherpaError),
         ([_audio([0.5], 0)], SherpaError),
@@ -1402,6 +1448,8 @@ class TestCheckAudio:
         ([_audio([0.5], float("nan"))], SherpaError),
         ([_audio([0.5], None)], SherpaError),
         ([_audio(), _audio(sample_rate=22050)], SherpaError),
+        ([_audio([[0.5] * 100])], SherpaError),
+        ([_audio([[0.5, 0.5]] * 100)], SherpaError),
     ]
 
     @pytest.mark.parametrize("results, error", BAD)
@@ -1428,6 +1476,14 @@ class TestCheckAudio:
         assert raised.type is error
         assert not out.exists()
 
+    def test_quiet_speech_is_audio(self, sherpa):
+        """Some zho speakers say a short word with a peak of about 0.01."""
+        tts = SimpleNamespace(backend="sherpa_onnx", model=MagicMock())
+        tts.model.generate.return_value = _audio([0.004, -0.004])
+        samples, _ = tts_module.synthesise_to_file(
+            tts, "是", TtsConfig(language="zho", no_save=True))
+        assert len(samples) == 2
+
     @pytest.mark.parametrize("backend", ["sherpa_onnx", "kitten", "supertonic", "piper_plus"])
     @pytest.mark.parametrize("text", ["", " \n", "...", "。", "😀"])
     def test_text_without_words(self, tmp_path, backend, text):
@@ -1444,6 +1500,47 @@ class TestCheckAudio:
         tts = SimpleNamespace(backend="supertonic", model=model, lang_code="en")
         with pytest.raises(AudioError, match="'Two.'"):
             tts_module.synthesise_to_file(tts, _SENTENCES, TtsConfig(no_save=True))
+
+
+class TestUnknownLetters:
+    """The voices make a noise of letters they do not know, sometimes a loud one."""
+
+    @staticmethod
+    def _synthesise(folder, lang, letters, text) -> Path:
+        _stage_letters(_stage(folder, lang), lang, letters)
+        out = folder / "out.wav"
+        cfg = TtsConfig(language=lang, model_dir=str(folder), output=str(out))
+        tts_module.synthesise_to_file(tts_module.build_tts(cfg, folder), text, cfg)
+        return out
+
+    @pytest.mark.parametrize("lang, letters, text", [
+        ("zho", "你好", "你好。"),
+        ("zho", "你好", "Hello 你!"),
+        ("zho", "ok", "OK"),                        # and looks up lower case
+        ("hin", "सेब1", "१. सेब।"),                  # digits that the voice lacks
+        ("zho", "不", "\uf967"),                     # sherpa-onnx composes the text
+        ("eng-supertonic", "Helo5\u0301", "Hello."),
+        ("eng-supertonic", "Helo5\u0301", "Hello გამა. 5"),
+        ("eng-supertonic", "Helo5\u0301", "\u00e9"),  # and decomposes it for these voices
+        ("eng-supertonic", "Helo5\u0301", "５"),
+        ("kor", "\u1112\u1161\u11ab", "한."),
+    ])
+    def test_known(self, tmp_path, sherpa, lang, letters, text):
+        assert self._synthesise(tmp_path, lang, letters, text).exists()
+
+    @pytest.mark.parametrize("lang, letters, text, named", [
+        ("zho", "你好", "Hello world.", "Hello world."),
+        ("zho", "你好", "2026", "2026"),
+        ("eng-supertonic", "Helo.\u05c1", "გამა.", "გამა."),
+        ("eng-supertonic", "Helo.\u05c1", "Hello. გამა.", "გამა."),
+        ("eng-supertonic", "Helo.\u05c1", "\ufb2a", "\ufb2a"),        # knows only its dot
+        ("eng-supertonic", "Helo.\u05c1", "𝐇𝐞𝐥𝐥𝐨", "𝐇𝐞𝐥𝐥𝐨"),    # dropped, not decomposed
+    ])
+    def test_unknown(self, tmp_path, sherpa, lang, letters, text, named):
+        with pytest.raises(AudioError, match=f"'{named}'.*knows no"):
+            self._synthesise(tmp_path, lang, letters, text)
+        sherpa.OfflineTts.return_value.generate.assert_not_called()
+        assert not (tmp_path / "out.wav").exists()
 
 
 # ---------------------------------------------------------------------------
