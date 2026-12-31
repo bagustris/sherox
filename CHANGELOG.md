@@ -198,6 +198,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sherox.wake` too, instead of a traceback.
 - `sherox list-models` names the Japanese voice that is really used, and Japanese among
   the Supertonic languages.
+- `sherox.asr --punctuation` always ended with a `RuntimeError` ("The model path is a
+  directory"), also with `--punct-model`. `sherox list-models` gave a wrong size for the
+  model: it is ~280 MB.
+- `sherox.server`, streaming mode: after 5 minutes of silence in one connection, the next
+  sentence was cut inside its first words (`NIGHTFA`, `LL`).
+- `sherox.tts --output` with a new folder, or without the extension of an audio format,
+  ended with a traceback after the synthesis. The folder is now created, and the
+  extension is checked before a model is loaded.
+- `sherox.sid --enroll` with a missing file enrolled the files before it, and a name that
+  starts with `#` was read as a comment. `--enroll-mic` with a name that cannot be used,
+  such as `a/b`, lost the recording: it is now an error before recording.
+- `sherox.sid` ended with a traceback for a recording of less than ~25 ms; the speaker is
+  now `unknown`, and such a reference recording is an error that names the file.
+- `sherox.kws --wav` with `--chunk-size 0` never ended.
+- `benchmark/benchmark_jvs.py`: `--gender` and the table by gender took `jvs001` to `jvs050`
+  for women and the others for men, which is wrong for 55 of the 100 speakers. They now
+  use `gender_f0range.txt` of the corpus, so earlier results by gender are wrong.
+  `--subset falsetto10` found no files.
+- `benchmark/benchmark_diarization.py`, whose results change: CER and KER compared the
+  transcript in the order of time with a reference in the order of speakers, so a perfect
+  transcript had errors; cpKER left out conversations without a transcript; and DER counted
+  errors near a boundary inside a segment of another speaker, in spite of the collar.
+- `benchmark/update_asr_diarization_leaderboard_jp.py` crashed with a `KeyError` when a
+  model had results for one dataset and for both. The newest result now counts.
+- `benchmark/run_ja_benchmark.sh --precision` skipped a model that had results in another
+  precision.
+- `benchmark/benchmark.py --manifest` accepts pipes as separators, as its README says.
+  The README named the wrong transcript files for LibriSpeech, and `benchmark_ja.py`
+  printed the Adlib score, which uses the CER, as if it used the KER.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15

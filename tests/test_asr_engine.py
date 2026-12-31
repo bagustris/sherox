@@ -512,6 +512,17 @@ class TestBuildDiarization:
 # transcribe_buffer
 # ---------------------------------------------------------------------------
 
+class TestBuildPunctuation:
+    def test_passes_the_model_file_of_the_directory(self, tmp_path):
+        (tmp_path / "tokens.json").touch()
+        model = tmp_path / "model.int8.onnx"
+        model.touch()
+        with patch.object(asr_engine, "_require_sherpa_onnx") as sherpa:
+            asr_engine.build_punctuation(Config(punct_model=str(tmp_path)))
+        config = sherpa.return_value.OfflinePunctuationModelConfig
+        config.assert_called_once_with(ct_transformer=str(model))
+
+
 class TestTranscribeBuffer:
     @pytest.mark.parametrize("seconds, texts", [(5, [" part 1"]), (70, [" part 1", "", " part 3"])])
     def test_whisper_gets_long_audio_in_pieces(self, seconds, texts):

@@ -74,10 +74,10 @@ LibriSpeech/
     103/
       1240/
         103-1240-0000.flac
-        103-1240-0000.normalized.txt
+        103-1240.trans.txt
 ```
 
-Pass the split root via `--data-dir`. The script auto-discovers `.flac` files and their matching `.normalized.txt` transcriptions.
+Pass the split root via `--data-dir`. The script auto-discovers `.flac` files and the `.trans.txt` transcriptions next to them.
 
 **Custom manifest** — instead of `--data-dir`, pass a TSV or CSV with two columns (no header):
 
@@ -356,11 +356,11 @@ python benchmark/benchmark_jsut.py --offline --output benchmark/results_jsut.jso
 
 ## benchmark_jvs.py — Japanese / JVS Corpus
 
-Evaluates Japanese ASR on the [JVS (Japanese Versatile Speech) corpus](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus) — 100 speakers (50 male, 50 female) each reading 100 sentences (`parallel100`), plus nonparallel, whispered, and falsetto subsets (~30 hours total). Supports per-speaker, subset, and gender filtering.
+Evaluates Japanese ASR on the [JVS (Japanese Versatile Speech) corpus](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus) — 100 speakers (49 male, 51 female) each reading 100 sentences (`parallel100`), plus nonparallel, whispered, and falsetto subsets (~30 hours total). Supports per-speaker, subset, and gender filtering.
 
 Primary metric: **KER** (Kana Error Rate). CER is also reported.
 
-- **Speakers**: `jvs001`–`jvs100` (female: `jvs001`–`jvs050`; male: `jvs051`–`jvs100`)
+- **Speakers**: `jvs001`–`jvs100`; `gender_f0range.txt` of the corpus tells who is male or female
 - **Subsets**: `parallel100`, `nonpara30`, `whisper10`, `falsetto10`
 - **Audio**: 24 kHz mono WAV, resampled to 16 kHz for ASR
 
@@ -378,8 +378,9 @@ jvs_ver1/
     nonpara30/
       wav24kHz16bit/  ...
       transcripts_utf8.txt
-    whisper10/  falsetto10/  ...
+    whisper10/  falset10/  ...
   jvs002/  ...
+  gender_f0range.txt
 ```
 
 Transcripts can use either colon-delimited (`VOICEACTRESS100_001:text`) or whitespace-delimited (`VOICEACTRESS100_001 text`) format.
@@ -421,7 +422,7 @@ python benchmark/benchmark_jvs.py --jvs-dir /data/jvs_ver1 --offline \
 | `--jvs-dir PATH` | `/data/jvs_ver1` | Root of the extracted JVS corpus |
 | `--subset SUBSET [...]` | `parallel100` | Subset(s): `parallel100`, `nonpara30`, `whisper10`, `falsetto10` |
 | `--speaker SPK [...]` | all | Restrict to specific speaker IDs (e.g. `jvs001 jvs002`) |
-| `--gender {male,female}` | all | Restrict to male (`jvs051`–`jvs100`) or female (`jvs001`–`jvs050`) speakers |
+| `--gender {male,female}` | all | Restrict to male or female speakers, from `gender_f0range.txt` |
 | `--model-dir PATH` | `models/parakeet-ctc-ja-int8` | Model directory |
 | `--model-type TYPE` | `parakeet-ctc-ja` | See supported types in `benchmark_ja.py` |
 | `--offline` | streaming | Use offline pipeline |

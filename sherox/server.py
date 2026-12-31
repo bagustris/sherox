@@ -355,7 +355,7 @@ async def _handle_ws_online(ws: WebSocket, asr: _AppState) -> None:
                     await loop.run_in_executor(None, asr.recognizer.decode_stream, stream)
                 text = asr.recognizer.get_result(stream).strip()
                 is_ep = asr.recognizer.is_endpoint(stream)
-                if is_ep and text:
+                if is_ep:       # after silence, too: it counts for the length of the next one
                     asr.recognizer.reset(stream)
 
             if is_ep and text:

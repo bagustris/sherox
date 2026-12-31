@@ -390,6 +390,8 @@ def _main_impl() -> None:
         verbose=args.verbose,
         channel=args.channel,
     )
+    if int(cfg.sample_rate * cfg.chunk_size) <= 0:
+        _error(f"--chunk-size must be at least one sample, got {args.chunk_size}")
     if args.wav:
         cfg.wav = args.wav  # type: ignore[attr-defined]
 

@@ -363,7 +363,7 @@ def run_benchmark(
     print(f"  Composite Score : {composite:.4f}  (KER + mean_RTF) / 2  (lower is better)")
     if term_acc:
         print(f"  Adlib Score     : {agg['adlib_composite_score']:.4f}"
-              f"  0.4×(1−KER) + 0.6×TermAcc  (higher is better)")
+              f"  0.4×(1−CER) + 0.6×TermAcc  (higher is better)")
     print(f"  Audio total     : {total_audio:.1f}s")
     print(f"  Proc total      : {total_proc:.1f}s")
 
@@ -395,7 +395,7 @@ def print_summary(model_name: str, results: List[Dict], agg: Dict) -> None:
     print(f"  Mean Latency(ms) : {agg['mean_latency_ms']:.1f}")
     print(f"  Composite Score  : {agg['composite_score']:.4f}  (KER + mean_RTF) / 2  (lower is better)")
     if has_terms:
-        print(f"  Adlib Score      : {agg['adlib_composite_score']:.4f}  0.4×(1−KER) + 0.6×TermAcc  (higher is better)")
+        print(f"  Adlib Score      : {agg['adlib_composite_score']:.4f}  0.4×(1−CER) + 0.6×TermAcc  (higher is better)")
     print("=" * 68)
     breakdown_title = "CER/KER & TermAcc by Category" if has_terms else "CER/KER by Category"
     print_group_breakdown(results, "category", breakdown_title)

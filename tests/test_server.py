@@ -267,8 +267,10 @@ class TestWebSocketOffline:
         handler = srv._handle_ws_offline
 
         async def observed(*args):
-            await handler(*args)
-            handled.set()
+            try:
+                await handler(*args)
+            finally:        # the test client may cancel it instead
+                handled.set()
 
         with (
             patch.object(srv, "build_vad", return_value=vad),
@@ -348,6 +350,20 @@ class TestWebSocketOnline:
         with client.websocket_connect("/ws") as ws:
             ws.send_bytes(self._frame())
             ws.receive_text()
+
+        mock_rec.reset.assert_called()
+
+    def test_stream_reset_after_endpoint_without_text(self, online_client):
+        """A long silence must not count for the length of the next utterance."""
+        client, mock_rec = online_client
+        mock_rec.is_ready.return_value = False
+        mock_rec.get_result.return_value.strip.return_value = ""
+        mock_rec.is_endpoint.return_value = True
+
+        with client.websocket_connect("/ws") as ws:
+            ws.send_bytes(self._frame())
+            ws.send_text('{"type": "stop"}')
+            assert json.loads(ws.receive_text())["type"] == "done"
 
         mock_rec.reset.assert_called()
 

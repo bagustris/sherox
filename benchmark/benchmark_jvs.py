@@ -3,7 +3,7 @@
 Japanese ASR benchmark on the JVS corpus (local dataset).
 
 JVS (Japanese Versatile Speech) is a large-scale text-reading corpus with
-100 speakers (50 male, 50 female) × 100 utterances (JSUT-style sentences),
+100 speakers (49 male, 51 female) × 100 utterances (JSUT-style sentences),
 plus whispered speech (100 utts) and falsetto speech (10 utts) per speaker.
   - Total: ~30 hours of audio
   - Sample rate: 24 kHz mono WAV → resampled to 16 kHz for ASR
@@ -25,10 +25,11 @@ Directory structure assumed:
           wav24kHz16bit/
             ...
           transcripts_utf8.txt
-        falsetto10/
+        falset10/
           ...
       jvs002/
         ...
+      gender_f0range.txt         (which speakers are male and female)
 
 Primary metric: KER (Kana Error Rate) — phonetically robust, handles kanji vs
 kana equivalence.  CER is also reported for comparison.
@@ -92,10 +93,8 @@ DEFAULT_ONLINE_MODEL_DIR = str(_PROJECT_DIR / "models" / "zipformer-ja")
 # Subsets shipped with JVS
 JVS_SUBSETS = ["parallel100", "nonpara30", "whisper10", "falsetto10"]
 
-# Speakers jvs001 … jvs100; jvs001–050 = female, jvs051–100 = male
-# (see https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus)
-_FEMALE_SPEAKERS = {f"jvs{i:03d}" for i in range(1, 51)}
-_MALE_SPEAKERS = {f"jvs{i:03d}" for i in range(51, 101)}
+# The corpus itself calls this folder "falset10"
+_SUBSET_DIRS = {"falsetto10": ("falset10", "falsetto10")}
 
 _MODEL_TYPE_ALIASES = {
     "parakeet-ctc-ja": "nemo_ctc",
@@ -139,6 +138,16 @@ def _load_transcripts(transcript_path: Path) -> Dict[str, str]:
     return trans
 
 
+def _load_genders(jvs_dir: Path) -> Dict[str, str]:
+    """Parse gender_f0range.txt of the corpus → {speaker: "male" | "female"}."""
+    path = jvs_dir / "gender_f0range.txt"
+    if not path.exists():
+        return {}
+    rows = (line.split() for line in path.read_text(encoding="utf-8").splitlines())
+    names = {"M": "male", "F": "female"}
+    return {row[0]: names[row[1]] for row in rows if len(row) > 1 and row[1] in names}
+
+
 def load_jvs_samples(
     jvs_dir: Path,
     speakers: Optional[List[str]] = None,
@@ -167,10 +176,12 @@ def load_jvs_samples(
         spk_dirs = sorted(jvs_dir.glob("jvs*"))
 
     # Apply gender filter
-    if gender == "female":
-        spk_dirs = [d for d in spk_dirs if d.name in _FEMALE_SPEAKERS]
-    elif gender == "male":
-        spk_dirs = [d for d in spk_dirs if d.name in _MALE_SPEAKERS]
+    genders = _load_genders(jvs_dir)
+    if gender:
+        if not genders:
+            print(f"Error: --gender needs gender_f0range.txt in {jvs_dir}", file=sys.stderr)
+            sys.exit(1)
+        spk_dirs = [d for d in spk_dirs if genders.get(d.name) == gender]
 
     samples: List[Dict] = []
     missing: List[str] = []
@@ -179,10 +190,11 @@ def load_jvs_samples(
         if not spk_dir.is_dir():
             continue
         spk_name = spk_dir.name
-        spk_gender = "female" if spk_name in _FEMALE_SPEAKERS else "male"
+        spk_gender = genders.get(spk_name, "unknown")
 
         for subset in subsets_to_use:
-            subset_dir = spk_dir / subset
+            folders = [spk_dir / name for name in _SUBSET_DIRS.get(subset, (subset,))]
+            subset_dir = next((d for d in folders if d.is_dir()), folders[0])
             wav_dir = subset_dir / "wav24kHz16bit"
             transcript_path = subset_dir / "transcripts_utf8.txt"
             if not wav_dir.exists():
@@ -403,7 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--speaker", default=None, nargs="+", metavar="SPK",
                    help="Restrict evaluation to specific speaker IDs (e.g. jvs001 jvs002).")
     p.add_argument("--gender", default=None, choices=["male", "female"],
-                   help="Restrict to male (jvs051-100) or female (jvs001-050) speakers.")
+                   help="Restrict to male or female speakers, as in gender_f0range.txt of the corpus.")
     p.add_argument("--model-dir", default=None, metavar="PATH")
     p.add_argument("--model-type", default=DEFAULT_OFFLINE_MODEL_TYPE, metavar="TYPE")
     p.add_argument("--offline", action="store_true")

@@ -36,7 +36,7 @@ MODEL_LABELS = {
 def discover() -> list[Path]:
     files = list(BENCHMARK_DIR.glob("results_diarization*.json"))
     files.extend(REPO_ROOT.glob("results_diarization*.json"))
-    return files
+    return sorted(files, key=lambda path: path.stat().st_mtime_ns)     # the newest one counts
 
 
 def load() -> dict[str, dict]:
@@ -68,36 +68,22 @@ def load() -> dict[str, dict]:
             }
         elif raw_ds == "mixed":
             # Mixed-dataset run: use per-conversation data to split by dataset
+            by_dataset: dict[str, list[dict]] = {}
             for conv in data.get("conversations", []):
-                conv_ds = DATASETS.get(conv.get("dataset", ""), "")
-                if not conv_ds or conv_ds not in DATASET_ORDER:
+                by_dataset.setdefault(DATASETS.get(conv.get("dataset", "")), []).append(conv)
+            for conv_ds, convs in by_dataset.items():
+                if conv_ds not in DATASET_ORDER:
                     continue
-                # Accumulate per-dataset conversation-level aggregation later
-                entry["datasets"].setdefault(conv_ds, {
-                    "_convs": [],
+                total_audio = sum(c.get("audio_duration_s", 0) for c in convs)
+                total_proc = sum(c.get("processing_time_s", 0) for c in convs)
+                entry["datasets"][conv_ds] = {
+                    "der": mean(c["der"] for c in convs),
+                    "cer": mean(c["cer"] for c in convs),
+                    "cpcer": mean(c["cpcer"] for c in convs),
+                    "rtf": total_proc / total_audio if total_audio > 0 else None,
+                    "latency_ms": total_proc / len(convs) * 1000,
                     "source": path.relative_to(REPO_ROOT).as_posix(),
-                })
-                entry["datasets"][conv_ds]["_convs"].append(conv)
-
-    # Finalise mixed-dataset aggregation
-    for entry in rows.values():
-        for ds_label, ds_data in entry["datasets"].items():
-            convs = ds_data.pop("_convs", None)
-            if convs is None:
-                continue
-            if not convs:
-                entry["datasets"][ds_label] = {}
-                continue
-            total_audio = sum(c.get("audio_duration_s", 0) for c in convs)
-            total_proc = sum(c.get("processing_time_s", 0) for c in convs)
-            entry["datasets"][ds_label] = {
-                "der": mean(c["der"] for c in convs),
-                "cer": mean(c["cer"] for c in convs),
-                "cpcer": mean(c["cpcer"] for c in convs),
-                "rtf": total_proc / total_audio if total_audio > 0 else None,
-                "latency_ms": total_proc / len(convs) * 1000 if convs else None,
-                "source": ds_data["source"],
-            }
+                }
 
     return rows
 

@@ -215,7 +215,7 @@ def load_hf_samples(
     ground-truth diarization reference for DER.  The .cha text is used for CER.
 
     Returns list of {id, dataset, audio, audio_duration,
-                      ref_diar_segs, ref_text_by_spk}.
+                      ref_diar_segs, ref_text_by_spk, ref_text}.
     """
     try:
         from datasets import load_dataset  # noqa: PLC0415
@@ -276,6 +276,7 @@ def load_hf_samples(
             "audio_duration": len(audio) / target_sr,
             "ref_diar_segs": ref_diar_segs,
             "ref_text_by_spk": ref_text_by_spk,
+            "ref_text": " ".join(utt["text"] for utt in cha_utts),
         })
 
         if max_convs and len(samples) >= max_convs:
@@ -328,13 +329,9 @@ def compute_der(
         f_start = max(0, int(seg["start_s"] * 1000 / frame_ms))
         f_end = min(n_frames - 1, int(seg["end_s"] * 1000 / frame_ms))
         ref_arr[f_start:f_end + 1] = ref_idx[seg["speaker"]]
-        for f in range(max(0, f_start - collar_frames), min(n_frames, f_end + 1 + collar_frames)):
-            collar_mask[f] = True
-        # Narrow collar to boundary regions only (overwrite interior)
-        if f_end > f_start + 2 * collar_frames:
-            interior_start = f_start + collar_frames
-            interior_end = f_end - collar_frames
-            collar_mask[interior_start:interior_end] = False
+        # Only add to the mask: a boundary may lie inside a segment of another speaker
+        collar_mask[max(0, f_start - collar_frames):f_start + collar_frames] = True
+        collar_mask[max(0, f_end - collar_frames):f_end + 1 + collar_frames] = True
 
     for start_s, end_s, spk in hyp_segs:
         f_start = max(0, int(start_s * 1000 / frame_ms))
@@ -487,7 +484,7 @@ def compute_cpker(
     n_ref = len(ref_labels)
     n_hyp = len(hyp_ids)
 
-    if n_ref == 0 or n_hyp == 0:
+    if n_ref == 0:
         return (1.0, 0, 0)
 
     # Precompute kana conversions to avoid repeated G2P calls
@@ -599,9 +596,7 @@ def run_benchmark(
         )
 
         # CER: chronological concat of all .cha texts vs hypothesis
-        ref_text_chron = " ".join(
-            t for texts in ref_text_by_spk.values() for t in texts
-        )
+        ref_text_chron = sample["ref_text"]
         hyp_text_chron = " ".join(s[3] for s in hyp_segs if s[3])
         _, edit_dist, ref_len = _compute_cer(ref_text_chron, hyp_text_chron, [])
         cer = min(edit_dist / ref_len, 1.0) if ref_len > 0 else 0.0

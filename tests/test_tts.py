@@ -226,6 +226,11 @@ class TestValidateRuntimeArgs:
     def test_output_dash_with_play_passes(self):
         tts_module._validate_runtime_args(self._args(play=True, output="-"))
 
+    @pytest.mark.parametrize("output", ["hello", "hello.txt", "v1.0/hello"])
+    def test_output_without_an_audio_extension_exits(self, output):
+        with pytest.raises(ConfigError, match="extension"):
+            tts_module._validate_runtime_args(self._args(output=output))
+
 
 # ---------------------------------------------------------------------------
 # _download_file
@@ -518,6 +523,17 @@ class TestSynthesiseToFile:
         assert sample_rate == 22050
         assert samples.dtype == np.float32
         mock_sf.write.assert_not_called()
+
+    @pytest.mark.parametrize("piper", [True, False])
+    def test_creates_the_folder_of_the_output(self, tmp_path, piper):
+        out = tmp_path / "new" / "out.wav"
+        if piper:
+            tts = self._piper(b"\x00\x40")
+        else:
+            tts = MagicMock()
+            tts.generate.return_value = SimpleNamespace(samples=[0.1, 0.2], sample_rate=22050)
+        tts_module.synthesise_to_file(tts, "はい" if piper else "Hello", TtsConfig(output=str(out)))
+        assert out.is_file()
 
     @staticmethod
     def _piper(*blocks: bytes):

@@ -342,6 +342,15 @@ class TestBuildManager:
         manager.add.assert_called_once_with("alice", pytest.approx(np.ones(192, dtype=np.float32)))
         assert result is manager
 
+    def test_too_short_recording_exits(self, tmp_path):
+        wav = tmp_path / "a.wav"
+        _write_wav(wav)
+        ext = self._make_extractor()
+        ext.compute.return_value = []
+        with patch.object(sid_module, "_require_sherpa_onnx"), \
+             pytest.raises(ConfigError, match="too short"):
+            sid_module._build_manager(ext, {"alice": [str(wav)]})
+
     def test_averages_multiple_files(self, tmp_path):
         w1, w2 = tmp_path / "a.wav", tmp_path / "b.wav"
         _write_wav(w1)
@@ -392,6 +401,15 @@ class TestIdentify:
         manager = MagicMock()
         manager.search.return_value = ""
         name = sid_module._identify(ext, manager, np.zeros(8000, dtype=np.float32), 16000, 0.6)
+        assert name == "unknown"
+
+    def test_returns_unknown_for_a_few_samples(self):
+        """The extractor has no embedding then, which the manager refuses."""
+        ext = self._make_extractor()
+        ext.compute.return_value = []
+        manager = MagicMock()
+        manager.search.side_effect = ValueError("Expected an embedding of dimension 192")
+        name = sid_module._identify(ext, manager, np.zeros(10, dtype=np.float32), 16000, 0.6)
         assert name == "unknown"
 
 
@@ -752,6 +770,19 @@ class TestEnrollSpeaker:
         lines = [l for l in spk_file.read_text().splitlines() if l.strip()]
         assert len(lines) == 2
 
+    def test_missing_wav_enrolls_nothing(self, tmp_path):
+        wav, spk_file = tmp_path / "a.wav", tmp_path / "speakers.txt"
+        _write_wav(wav)
+        with pytest.raises(ConfigError):
+            sid_module.enroll_speaker("alice", [str(wav), "/no/such/file.wav"], str(spk_file))
+        assert not spk_file.exists()
+
+    def test_name_that_looks_like_a_comment_exits(self, tmp_path):
+        wav, spk_file = tmp_path / "a.wav", tmp_path / "speakers.txt"
+        _write_wav(wav)
+        with pytest.raises(ConfigError, match="#"):
+            sid_module.enroll_speaker("#1", [str(wav)], str(spk_file))
+
     def test_main_enroll_mode_calls_enroll_speaker(self, tmp_path):
         wav = tmp_path / "ref.wav"
         wav.touch()
@@ -854,6 +885,15 @@ class TestParseArgsEnrollMic:
 
 
 class TestEnrollSpeakerMic:
+    @pytest.mark.parametrize("name", [" ", "#1", "a/b"])
+    def test_refuses_a_bad_name_before_recording(self, tmp_path, name):
+        with patch("sherox.sid.build_vad") as vad, \
+             patch("sherox.sid.mic_stream", return_value=iter([])) as mic, \
+             pytest.raises(ConfigError, match="speaker name"):
+            vad.return_value.empty.return_value = True
+            sid_module.enroll_speaker_mic(name, str(tmp_path / "speakers.txt"))
+        mic.assert_not_called()
+
     def test_captures_and_saves(self, tmp_path):
         vad_path = tmp_path / "silero_vad.onnx"
         vad_path.touch()

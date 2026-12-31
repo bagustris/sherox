@@ -519,7 +519,7 @@ def build_punctuation(cfg: Config):
     sherpa_onnx = _require_sherpa_onnx()
     config = sherpa_onnx.OfflinePunctuationConfig(
         model=sherpa_onnx.OfflinePunctuationModelConfig(
-            ct_transformer=cfg.punct_model,
+            ct_transformer=_find(Path(cfg.punct_model), "model*.onnx"),     # not the directory
         ),
     )
     return sherpa_onnx.OfflinePunctuation(config)
