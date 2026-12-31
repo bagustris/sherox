@@ -216,6 +216,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for women and the others for men, which is wrong for 55 of the 100 speakers. They now
   use `gender_f0range.txt` of the corpus, so earlier results by gender are wrong.
   `--subset falsetto10` found no files.
+- `benchmark/benchmark_diarization.py`, whose results change: CER and KER compared the
+  transcript in the order of time with a reference in the order of speakers, so a perfect
+  transcript had errors; cpKER left out conversations without a transcript; and DER counted
+  errors near a boundary inside a segment of another speaker, in spite of the collar.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
