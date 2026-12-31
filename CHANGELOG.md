@@ -212,6 +212,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sherox.sid` ended with a traceback for a recording of less than ~25 ms; the speaker is
   now `unknown`, and such a reference recording is an error that names the file.
 - `sherox.kws --wav` with `--chunk-size 0` never ended.
+- `benchmark/benchmark_jvs.py`: `--gender` and the table by gender took `jvs001` to `jvs050`
+  for women and the others for men, which is wrong for 55 of the 100 speakers. They now
+  use `gender_f0range.txt` of the corpus, so earlier results by gender are wrong.
+  `--subset falsetto10` found no files.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
