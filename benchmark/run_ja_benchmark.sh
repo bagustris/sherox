@@ -130,13 +130,13 @@ with open(path, "w") as f:
 PYEOF
 }
 
-# Return 0 if a result JSON already exists for this model+dataset combination.
+# Return 0 if a result JSON already exists for this model+dataset+precision combination.
 # Checks the canonical filename first (fast path), then scans all results*.json
 # files by content so older results saved under different names are recognised.
 result_exists() {
-  local canonical_file="$1" model_dir_base="$2" ds_field="$3"
+  local canonical_file="$1" model_dir_base="$2" ds_field="$3" precision="$4"
   [[ -f "$canonical_file" ]] && return 0
-  MODEL_DIR_BASE="$model_dir_base" DS_FIELD="$ds_field" \
+  MODEL_DIR_BASE="$model_dir_base" DS_FIELD="$ds_field" PRECISION="$precision" \
   BENCH_DIR="$BENCH_DIR" REPO_ROOT="$REPO_ROOT" "$PYTHON" - <<'PYEOF'
 import json, os, sys
 from pathlib import Path
@@ -144,10 +144,13 @@ bench = Path(os.environ["BENCH_DIR"])
 root  = Path(os.environ["REPO_ROOT"])
 want_dir = os.environ["MODEL_DIR_BASE"]
 want_ds  = os.environ["DS_FIELD"]
+want_prec = os.environ["PRECISION"]
 for p in [*bench.glob("results*.json"), *root.glob("results*.json")]:
     try:
         d = json.loads(p.read_text())
-        if Path(d.get("model_dir", "")).name == want_dir and d.get("dataset", "") == want_ds:
+        prec = (d.get("precision") or "").replace("auto", "")
+        if (Path(d.get("model_dir", "")).name == want_dir and d.get("dataset", "") == want_ds
+                and prec == want_prec):
             sys.exit(0)
     except Exception:
         pass
@@ -248,10 +251,10 @@ for entry in "${ALL_MODELS[@]}"; do
   need_jsut=$RUN_JSUT
   need_jvs=$RUN_JVS
   if [[ $FORCE -eq 0 ]]; then
-    result_exists "$adlib_out" "$model_dir_base" "holotherapper/adlib-devterm" && need_adlib=0
-    result_exists "$jvnv_out"  "$model_dir_base" "JVNV"                        && need_jvnv=0
-    result_exists "$jsut_out"  "$model_dir_base" "japanese-asr/ja_asr.jsut_basic5000" && need_jsut=0
-    result_exists "$jvs_out"   "$model_dir_base" "JVS"                         && need_jvs=0
+    result_exists "$adlib_out" "$model_dir_base" "holotherapper/adlib-devterm" "$prec" && need_adlib=0
+    result_exists "$jvnv_out"  "$model_dir_base" "JVNV" "$prec"                        && need_jvnv=0
+    result_exists "$jsut_out"  "$model_dir_base" "japanese-asr/ja_asr.jsut_basic5000" "$prec" && need_jsut=0
+    result_exists "$jvs_out"   "$model_dir_base" "JVS" "$prec"                         && need_jvs=0
   fi
   if [[ $need_adlib -eq 0 && $need_jvnv -eq 0 && $need_jsut -eq 0 && $need_jvs -eq 0 ]]; then
     echo "skip  $model_key${prec_suffix:+ ($PRECISION)} — results exist (--force to rerun)"

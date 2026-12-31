@@ -220,6 +220,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transcript in the order of time with a reference in the order of speakers, so a perfect
   transcript had errors; cpKER left out conversations without a transcript; and DER counted
   errors near a boundary inside a segment of another speaker, in spite of the collar.
+- `benchmark/update_asr_diarization_leaderboard_jp.py` crashed with a `KeyError` when a
+  model had results for one dataset and for both. The newest result now counts.
+- `benchmark/run_ja_benchmark.sh --precision` skipped a model that had results in another
+  precision.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
