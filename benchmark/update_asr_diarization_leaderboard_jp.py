@@ -3,13 +3,21 @@
 
 Scans `benchmark/` and the repo root for `results_diarization*.json`, groups by
 model directory, and writes a summary table with diarization metrics.
+Results with another scoring protocol or for a part of a dataset are left out.
 JSON files are the source of truth; the markdown is fully derived.
 """
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from statistics import mean
+
+_BENCH_DIR = Path(__file__).resolve().parent
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+
+from diarization_scoring import PROTOCOL, aggregate  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARK_DIR = REPO_ROOT / "benchmark"
@@ -18,7 +26,6 @@ OUTPUT = BENCHMARK_DIR / "ASR_DIARIZATION_LEADERBOARD_JP.md"
 DATASETS = {
     "callhome-jpn": "CALLHOME-JPN",
     "sakura": "SAKURA",
-    "mixed": None,  # multi-dataset runs — skip direct dataset attribution
 }
 DATASET_ORDER = ["CALLHOME-JPN", "SAKURA"]
 
@@ -39,51 +46,43 @@ def discover() -> list[Path]:
     return sorted(files, key=lambda path: path.stat().st_mtime_ns)     # the newest one counts
 
 
+def _skip(name: str, reason: str) -> None:
+    print(f"Skipping {name}: {reason}", file=sys.stderr)
+
+
 def load() -> dict[str, dict]:
     rows: dict[str, dict] = {}
     for path in discover():
         with path.open() as f:
             data = json.load(f)
 
-        # Determine dataset label
-        raw_ds = data.get("dataset", "")
-        ds_label = DATASETS.get(raw_ds)
+        name = path.relative_to(REPO_ROOT).as_posix()
+        if data.get("scoring") != PROTOCOL:
+            _skip(name, "scored with another protocol; score it again with "
+                        "benchmark_diarization.py --rescore")
+            continue
 
         model_dir = Path(data.get("model_dir", "?")).name
-        agg = data.get("aggregate", {})
-
-        entry = rows.setdefault(model_dir, {
-            "label": MODEL_LABELS.get(model_dir, model_dir),
-            "datasets": {},
-        })
-
-        if ds_label and ds_label in DATASET_ORDER:
-            entry["datasets"][ds_label] = {
-                "der": agg.get("der"),
-                "cer": agg.get("cer"),
-                "cpcer": agg.get("cpcer"),
-                "rtf": agg.get("mean_rtf"),
-                "latency_ms": agg.get("mean_latency_ms"),
-                "source": path.relative_to(REPO_ROOT).as_posix(),
+        for raw_ds, size in data["cohort"].items():
+            if raw_ds not in DATASETS:
+                continue
+            if size["evaluated"] != size["available"]:
+                _skip(name, f"only {size['evaluated']} of {size['available']} "
+                            f"conversations of {raw_ds}")
+                continue
+            agg = aggregate([c for c in data["conversations"] if c["dataset"] == raw_ds])
+            entry = rows.setdefault(model_dir, {
+                "label": MODEL_LABELS.get(model_dir, model_dir),
+                "datasets": {},
+            })
+            entry["datasets"][DATASETS[raw_ds]] = {
+                "der": agg["der"],
+                "cer": agg["cer"],
+                "cpcer": agg["cpcer"],
+                "rtf": agg["mean_rtf"],
+                "latency_ms": agg["mean_latency_ms"],
+                "source": name,
             }
-        elif raw_ds == "mixed":
-            # Mixed-dataset run: use per-conversation data to split by dataset
-            by_dataset: dict[str, list[dict]] = {}
-            for conv in data.get("conversations", []):
-                by_dataset.setdefault(DATASETS.get(conv.get("dataset", "")), []).append(conv)
-            for conv_ds, convs in by_dataset.items():
-                if conv_ds not in DATASET_ORDER:
-                    continue
-                total_audio = sum(c.get("audio_duration_s", 0) for c in convs)
-                total_proc = sum(c.get("processing_time_s", 0) for c in convs)
-                entry["datasets"][conv_ds] = {
-                    "der": mean(c["der"] for c in convs),
-                    "cer": mean(c["cer"] for c in convs),
-                    "cpcer": mean(c["cpcer"] for c in convs),
-                    "rtf": total_proc / total_audio if total_audio > 0 else None,
-                    "latency_ms": total_proc / len(convs) * 1000,
-                    "source": path.relative_to(REPO_ROOT).as_posix(),
-                }
 
     return rows
 
@@ -176,11 +175,15 @@ def render(rows: dict[str, dict]) -> str:
     out.append("- **Latency** — mean per-conversation wall-clock time (ms)")
     out.append("- **DER** — diarization error rate = (missed + false alarm + speaker confusion) / total reference speech")
     out.append("  - Collar: ±250 ms around reference segment boundaries")
+    out.append("  - Overlapping speech is scored: time with two speakers counts twice")
     out.append("  - Optimal speaker mapping via Hungarian algorithm")
     out.append("- **CER** — character error rate on chronologically concatenated transcript")
     out.append("  - Normalization: NFKC + lowercase + strip Japanese punctuation + strip whitespace")
     out.append("- **cpCER** — concatenated minimum-permutation CER")
     out.append("  - Groups text per speaker, finds optimal speaker-label mapping, computes CER")
+    out.append("  - The text of extra or missing speakers counts as insertions or deletions")
+    out.append("- Error rates of a dataset are pooled: all errors / all reference speech or text. "
+               "\"Avg\" is the mean over the datasets.")
     out.append("")
     out.append("Full details in [`benchmark/README.md`](README.md).")
     out.append("")
@@ -208,7 +211,7 @@ def main() -> None:
     rows = load()
     if not rows:
         raise SystemExit(
-            "No diarization results found. "
+            "No usable diarization results found. "
             "Run benchmark_diarization.py with --output, then re-run this script."
         )
     OUTPUT.write_text(render(rows))

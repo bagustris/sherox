@@ -11,6 +11,7 @@ Tools for evaluating live-asr-sherpa models on accuracy, speed, and composite sc
 | [`benchmark_jvnv.py`](#benchmark_jvnvpy--japanese-jvnv-emotional-speech) | [JVNV v1](https://ss-takashi.sakura.ne.jp/corpus/jvnv/) (local) | Japanese | KER / CER |
 | [`benchmark_jsut.py`](#benchmark_jsutpy--japanese-jsut-basic5000) | [JSUT Basic5000](https://huggingface.co/datasets/japanese-asr/ja_asr.jsut_basic5000) (HuggingFace) | Japanese | KER / CER |
 | [`benchmark_jvs.py`](#benchmark_jvspy--japanese-jvs-corpus) | [JVS corpus](https://sites.google.com/site/shinnosuketakamichi/research-topics/jvs_corpus) (local) | Japanese | KER / CER |
+| [`benchmark_diarization.py`](#benchmark_diarizationpy--japanese-diarization--asr) | Callhome Japan, Sakura (HuggingFace + local `.cha`) | Japanese | DER, cpCER |
 | [`benchmark_align.py`](#benchmark_alignpy--forced-alignment-timit) | [TIMIT sample](https://www.nltk.org/nltk_data/), [WildPhonemes](https://doi.org/10.5281/zenodo.24484757), Common Voice + [VoxCommunis](https://huggingface.co/datasets/pacscilab/VoxCommunis) (local) | English, Japanese, Indonesian | Boundary error (ms), mismatch-detection F1 |
 | [`benchmark_tts.py`](#benchmark_ttspy--english-voices) | Built-in sentences | English | WER of a recogniser, terms heard |
 | [`bench_resample.py`](#bench_resamplepy--resampler-quality) | Synthetic signal | — | SNR / passband ripple |
@@ -433,6 +434,34 @@ python benchmark/benchmark_jvs.py --jvs-dir /data/jvs_ver1 --offline \
 | `--max-utts N` | all | Limit to first N utterances |
 | `--verbose` | off | Print REF/HYP per utterance |
 | `--output FILE` | — | Save full results to JSON |
+
+---
+
+## benchmark_diarization.py — Japanese Diarization + ASR
+
+Evaluates speaker diarization with ASR on whole conversations from Callhome Japan and Sakura. The audio comes from Hugging Face (`talkbank/callhome`, `talkbank/sakura`), the reference text from the `.cha` archives `data/jpn.zip` and `data/Sakura.zip`.
+
+```bash
+python benchmark/benchmark_diarization.py --dataset both --offline \
+  --output benchmark/results_diarization_parakeet.json
+
+# Score saved results again after a change of the scoring, without audio and models
+python benchmark/benchmark_diarization.py \
+  --rescore benchmark/results_diarization_parakeet.json \
+  --output benchmark/results_diarization_parakeet.json
+```
+
+| Metric | Definition |
+|--------|------------|
+| DER | (missed + false alarm + confusion) / reference speaker time, with the best mapping of the speakers. Overlapping speech is scored: time with two speakers counts twice. ±250 ms around each reference boundary is not scored. Can exceed 100% |
+| CER, KER | Edits on the whole transcript in order of time, as characters or kana |
+| cpCER, cpKER | Edits per speaker, with the best mapping. The text of extra or missing speakers is inserted or deleted |
+
+Rates of several conversations are pooled: all errors / all reference speech or text. Text rates stop at 100%.
+
+The reference text is sorted by the start time in the `.cha` file. An utterance without a timestamp stays behind the one before it in the file.
+
+A results file has the raw counts of each conversation (`counts`), the scoring protocol (`scoring`) and how many conversations of each dataset were evaluated (`cohort`). `update_asr_diarization_leaderboard_jp.py` leaves out results with another protocol, such as those without `scoring`, and results for a part of a dataset (`--max-convs`).
 
 ---
 

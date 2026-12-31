@@ -186,7 +186,11 @@ if [[ ${#RESULTS[@]} -eq 0 ]]; then
     exit 1
 fi
 
-python "$SCRIPT_DIR/update_asr_diarization_leaderboard_jp.py"
+if [[ -n "$MAX_CONVS" ]]; then
+    echo "Results with --max-convs are partial — skipping leaderboard update."
+else
+    python "$SCRIPT_DIR/update_asr_diarization_leaderboard_jp.py"
+fi
 
 # ---------------------------------------------------------------------------
 # Summary

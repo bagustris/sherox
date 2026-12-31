@@ -220,6 +220,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transcript in the order of time with a reference in the order of speakers, so a perfect
   transcript had errors; cpKER left out conversations without a transcript; and DER counted
   errors near a boundary inside a segment of another speaker, in spite of the collar.
+  Further, DER lost all but one of several simultaneous speakers and depended on the
+  order of the segments: overlapping speech is now scored for each speaker, as in NIST
+  md-eval. cpCER and cpKER left out the text of extra speakers. The rates of a corpus are
+  now total errors / total reference everywhere; they were means of rates in places. The
+  reference is sorted by its timestamps. Results files have the raw counts, the scoring
+  protocol and the number of conversations, and `--rescore FILE` scores older results
+  again without audio and models.
+- `benchmark/update_asr_diarization_leaderboard_jp.py` leaves out results with another
+  scoring protocol, which includes all earlier ones, or for only a part of a dataset.
 - `benchmark/update_asr_diarization_leaderboard_jp.py` crashed with a `KeyError` when a
   model had results for one dataset and for both. The newest result now counts.
 - `benchmark/run_ja_benchmark.sh --precision` skipped a model that had results in another
