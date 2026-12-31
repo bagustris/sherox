@@ -198,6 +198,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sherox.wake` too, instead of a traceback.
 - `sherox list-models` names the Japanese voice that is really used, and Japanese among
   the Supertonic languages.
+- `sherox.asr --punctuation` always ended with a `RuntimeError` ("The model path is a
+  directory"), also with `--punct-model`. `sherox list-models` gave a wrong size for the
+  model: it is ~280 MB.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15

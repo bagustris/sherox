@@ -191,7 +191,7 @@ _OTHER_MODELS: list[tuple[str, str, str, str, str, str]] = [
     ("align",   "wav2vec2-base-960h-onnx",     "en",         "offline", "~95 MB",  "wav2vec2 CTC (int8) for forced alignment (sherox.align; needs sherox[align])"),
     ("align",   "wav2vec2-large-xlsr-indonesian-onnx", "id",  "offline", "~317 MB", "wav2vec2 CTC (int8) for forced alignment (sherox.align --language id; needs sherox[align])"),
     ("align",   "wav2vec2-japanese-hiragana-onnx", "ja",      "offline", "~317 MB", "wav2vec2 CTC, hiragana, for forced alignment (sherox.align --language ja; needs sherox[align-ja])"),
-    ("punct",   "punct-ct-transformer-zh-en",  "zh, en",     "offline", "~40 MB",  "CT-Transformer punctuation restoration"),
+    ("punct",   "punct-ct-transformer-zh-en",  "zh, en",     "offline", "~280 MB", "CT-Transformer punctuation restoration"),
     ("diarization", "sherpa-onnx-pyannote-segmentation-3-0", "en", "offline", "~30 MB", "Pyannote speaker segmentation"),
     ("diarization", "nemo_en_speakerverification_speakernet", "en", "offline", "~22 MB", "NeMo speaker embedding extractor"),
     ("wake", "user-provided ONNX (livekit-wakeword)", "language-independent", "online", "varies", "Custom wake-word models trained via livekit-wakeword"),
