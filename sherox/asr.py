@@ -410,7 +410,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--punctuation",
         action="store_true",
-        help="Restore punctuation using a CT-Transformer model (auto-downloaded). Primarily trained on zh+en.",
+        help=(
+            "Restore punctuation using a CT-Transformer model (auto-downloaded). Primarily trained "
+            "on zh+en. Text that the ASR model has punctuated stays as it is"
+        ),
     )
     parser.add_argument(
         "--punct-model",
