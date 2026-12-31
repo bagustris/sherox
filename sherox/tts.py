@@ -675,6 +675,11 @@ def _validate_runtime_args(args: argparse.Namespace) -> None:
         _error(f"--threads must be > 0, got {args.threads}")
     if (args.no_save or _output_disables_save(args.output)) and not args.play:
         _error("--no-save, --output none, and --output - require --play so generated audio is used.")
+    if not args.no_save and not _output_disables_save(args.output):
+        from soundfile import available_formats  # noqa: PLC0415
+
+        if Path(args.output).suffix[1:].upper() not in available_formats():
+            _error(f"--output needs the extension of an audio format, such as .wav: {args.output}")
 
 
 def add_voice_args(parser: argparse.ArgumentParser) -> None:
@@ -1213,6 +1218,7 @@ def synthesise_to_file(tts, text: str, cfg: TtsConfig) -> Optional[tuple[np.ndar
         samples, sample_rate = _require_soundfile().read(buffer, dtype="float32")
         _check_audio(samples, sample_rate, text)
         if should_save:
+            Path(cfg.output).parent.mkdir(parents=True, exist_ok=True)
             Path(cfg.output).write_bytes(buffer.getvalue())
         return samples, sample_rate
 
@@ -1255,6 +1261,7 @@ def synthesise_to_file(tts, text: str, cfg: TtsConfig) -> Optional[tuple[np.ndar
 
     if should_save:
         soundfile = _require_soundfile()
+        Path(cfg.output).parent.mkdir(parents=True, exist_ok=True)
         soundfile.write(cfg.output, samples, samplerate=sample_rate)
     return samples, sample_rate
 

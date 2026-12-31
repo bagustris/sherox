@@ -203,6 +203,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model: it is ~280 MB.
 - `sherox.server`, streaming mode: after 5 minutes of silence in one connection, the next
   sentence was cut inside its first words (`NIGHTFA`, `LL`).
+- `sherox.tts --output` with a new folder, or without the extension of an audio format,
+  ended with a traceback after the synthesis. The folder is now created, and the
+  extension is checked before a model is loaded.
 - README: options, model names and a Python example that did not exist.
 
 ## [0.9.0] - 2026-07-15
