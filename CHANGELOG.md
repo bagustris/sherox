@@ -201,6 +201,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sherox.asr --punctuation` always ended with a `RuntimeError` ("The model path is a
   directory"), also with `--punct-model`. `sherox list-models` gave a wrong size for the
   model: it is ~280 MB.
+- `sherox.asr --punctuation` only adds marks. The model on its own doubles the marks of
+  text that has punctuation, breaks numbers (`$ 5 . 20`), removes the spaces of Russian and
+  Korean, and writes `，` and `。` in every language.
 - `sherox.server`, streaming mode: after 5 minutes of silence in one connection, the next
   sentence was cut inside its first words (`NIGHTFA`, `LL`).
 - `sherox.tts --output` with a new folder, or without the extension of an audio format,

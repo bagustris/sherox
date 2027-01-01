@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Generator, NamedTuple, Optional, Tuple
 
 import logging
+import re
 import numpy as np
 from rich.console import Console
 from rich.text import Text
@@ -322,6 +323,48 @@ def write_txt(
     write_text_atomic(Path(path), "".join(text + "\n" for _, _, text in subtitles))
 
 
+# Marks that the punctuation model adds, and what they are outside Chinese and Japanese
+_ADDED_MARKS = {"，": ",", "、": ",", "。": ".", "？": "?", "！": "!", **{c: c for c in ",.?!"}}
+_PUNCTUATED = re.compile(r"[，、。？！；：]|[,.?!;:](?=\s|$)")     # not the point in 3.5
+_KANA = re.compile(r"[\u3040-\u30ff]")
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def _punctuate(punctuation: Any, text: str) -> str:
+    """Return *text* with the marks that the model *punctuation* adds, else unchanged.
+
+    The model writes "$ 5 . 20" for "$5.20", removes the spaces of Russian and Korean and
+    always uses Chinese marks. So only its marks are taken, and written as in the language
+    of the text. A text that has punctuation keeps it: the model would double the marks.
+    """
+    if _PUNCTUATED.search(text):
+        return text
+    cjk = _CJK.search(text) is not None
+    kana = _KANA.search(text) is not None
+    result, pos = [], 0         # text[:pos] is in the result
+    for char in punctuation.add_punctuation(text):
+        if char.isspace():
+            continue
+        start = pos
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos < len(text) and text[pos] == char:
+            pos += 1
+            result.append(text[start:pos])
+            continue
+        if char not in _ADDED_MARKS:
+            logging.debug("The punctuation model changed the text: %r", text)
+            return text
+        at_word_end = pos > start or pos == len(text)
+        if cjk and (at_word_end or _CJK.search(text[start - 1:start + 1])):
+            result.append("、" if kana and char == "，" else char)      # needs no space after it
+        else:
+            pos = start
+            if at_word_end:
+                result.append(_ADDED_MARKS[char])
+    return "".join(result) + text[pos:]
+
+
 # ── Online (streaming) recogniser loop ──────────────────────────────────────
 
 def run_streaming(
@@ -413,7 +456,7 @@ def run_streaming(
         text = utt.result.text
         if punctuation is not None:
             try:
-                text = punctuation.add_punctuation(text)
+                text = _punctuate(punctuation, text)
             except Exception as exc:
                 logging.debug("Punctuation failed: %s", exc)
         speaker_id = None
@@ -564,7 +607,7 @@ def run_offline_vad_streaming(
             return
         if punctuation is not None:
             try:
-                text = punctuation.add_punctuation(text)
+                text = _punctuate(punctuation, text)
             except Exception as exc:
                 logging.debug("Punctuation failed: %s", exc)
         speaker_id: Optional[int] = None
